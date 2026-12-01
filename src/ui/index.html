@@ -1,0 +1,1009 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MCP Pulse — Usage Ranking & RAM Optimizer</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-card: rgba(18, 25, 38, 0.88);
+      --bg-elevated: #161f30;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.14);
+      --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.14);
+      --radius: 12px;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background:
+        radial-gradient(900px 500px at 10% -10%, rgba(56, 189, 248, 0.12), transparent 60%),
+        radial-gradient(800px 500px at 90% -10%, rgba(167, 139, 250, 0.10), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 24px 20px 64px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .logo {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #38bdf8, #818cf8);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      color: #08101c;
+      font-size: 16px;
+      letter-spacing: -0.5px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.3px;
+    }
+
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .header-actions {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      font: inherit;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      transition: all 0.15s ease;
+    }
+
+    button:hover { border-color: rgba(148, 163, 184, 0.4); transform: translateY(-1px); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+
+    button.primary {
+      background: linear-gradient(135deg, #0284c7, #6366f1);
+      border-color: transparent;
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    button.danger {
+      background: var(--red-soft);
+      border-color: rgba(248, 113, 113, 0.3);
+      color: var(--red);
+    }
+
+    button.sm {
+      padding: 4px 9px;
+      font-size: 12px;
+      border-radius: 6px;
+    }
+
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-bottom: 22px;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      backdrop-filter: blur(8px);
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-bottom: 8px;
+    }
+
+    .kpi-value {
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.5px;
+    }
+
+    .kpi-sub {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 8px 14px;
+      border-radius: 8px;
+    }
+
+    .tab-btn.active {
+      background: var(--accent-soft);
+      border-color: rgba(56, 189, 248, 0.3);
+      color: var(--accent);
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 18px;
+      margin-bottom: 22px;
+    }
+
+    .section-title {
+      font-size: 15px;
+      font-weight: 600;
+      margin: 0 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .chart-row {
+      display: grid;
+      grid-template-columns: 180px 1fr 110px;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 10px;
+      font-size: 13px;
+    }
+
+    .chart-label {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .bar-track {
+      height: 10px;
+      background: rgba(148, 163, 184, 0.12);
+      border-radius: 999px;
+      overflow: hidden;
+      display: flex;
+    }
+
+    .bar-fill-frecency {
+      height: 100%;
+      background: linear-gradient(90deg, #38bdf8, #818cf8);
+      border-radius: 999px;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    input, select {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font: inherit;
+      font-size: 13px;
+    }
+
+    input[type="search"] { flex: 1; min-width: 220px; }
+
+    .table-wrap { overflow-x: auto; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 11px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    th {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    tr:hover td { background: rgba(148, 163, 184, 0.04); }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .badge.running { background: var(--green-soft); color: var(--green); }
+    .badge.sleeping { background: var(--accent-soft); color: var(--accent); }
+    .badge.disabled { background: var(--red-soft); color: var(--red); }
+    .badge.unwrapped { background: var(--amber-soft); color: var(--amber); }
+    .badge.remote { background: var(--purple-soft); color: var(--purple); }
+    .badge.pin { background: var(--amber-soft); color: var(--amber); margin-left: 6px; }
+
+    .actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .muted { color: var(--muted); font-size: 12px; }
+
+    .hidden { display: none !important; }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.72);
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      z-index: 50;
+    }
+
+    .modal {
+      width: 100%;
+      max-width: 720px;
+      max-height: 88vh;
+      overflow-y: auto;
+      background: #111827;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .form-field label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+
+    .form-field input { width: 100%; }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #1e293b;
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      z-index: 100;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="logo">MP</div>
+        <div>
+          <h1>MCP Pulse</h1>
+          <p>Rank MCP servers by frecency, sleep idle processes, and reclaim RAM &amp; context tokens</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-scan">Rescan Clients</button>
+        <button id="btn-open-optimize" class="primary">Optimize RAM</button>
+      </div>
+    </header>
+
+    <section class="kpis" id="kpi-grid"></section>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="servers">Servers &amp; Ranking</button>
+      <button class="tab-btn" data-tab="processes">Live Processes</button>
+      <button class="tab-btn" data-tab="profiles">Profiles</button>
+    </div>
+
+    <div id="tab-servers">
+      <div class="grid-2">
+        <div class="card">
+          <div class="section-title">
+            <span>Top Ranked Servers (Frecency Score)</span>
+            <span class="muted" id="chart-subtitle"></span>
+          </div>
+          <div id="ranking-chart"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="toolbar">
+          <input type="search" id="search-input" placeholder="Search servers or clients..." />
+          <select id="client-filter">
+            <option value="">All clients</option>
+          </select>
+          <select id="tier-filter">
+            <option value="">All tiers</option>
+            <option value="essential">Essential</option>
+            <option value="active">Active</option>
+            <option value="idle">Idle</option>
+            <option value="unused">Unused</option>
+            <option value="disabled">Disabled</option>
+          </select>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Server</th>
+                <th>Client</th>
+                <th>State</th>
+                <th>Calls (7d / Total)</th>
+                <th>Frecency</th>
+                <th>RAM</th>
+                <th>Est. Tokens</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="servers-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div id="tab-processes" class="hidden">
+      <div class="card">
+        <div class="section-title">
+          <span>Active &amp; Sleeping Proxy Processes</span>
+          <button id="btn-clean-zombies" class="danger sm">Clean Zombies</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Server ID</th>
+                <th>State</th>
+                <th>Proxy PID</th>
+                <th>Child PID</th>
+                <th>Tree RSS</th>
+                <th>Child Count</th>
+                <th>Last Activity</th>
+              </tr>
+            </thead>
+            <tbody id="processes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div id="tab-profiles" class="hidden">
+      <div class="card">
+        <div class="section-title">
+          <span>Server Profiles</span>
+          <div style="display:flex;gap:8px;">
+            <input id="profile-name-input" placeholder="Profile name (e.g. minimal)" />
+            <button id="btn-save-profile" class="primary sm">Save Current Enabled</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Servers Included</th>
+                <th>Created</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="profiles-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Optimize Modal -->
+  <div id="optimize-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 style="margin:0;">RAM &amp; Context Optimizer</h3>
+        <button id="btn-close-optimize" class="sm">Close</button>
+      </div>
+      <div class="form-grid">
+        <div class="form-field">
+          <label>Inactive Days Threshold</label>
+          <input type="number" id="opt-inactive-days" value="14" min="0" />
+        </div>
+        <div class="form-field">
+          <label>Min Frecency Score</label>
+          <input type="number" id="opt-min-frecency" value="0.25" step="0.05" min="0" />
+        </div>
+        <div class="form-field">
+          <label>Keep Top N (optional)</label>
+          <input type="number" id="opt-keep-top" placeholder="e.g. 5" min="0" />
+        </div>
+        <div class="form-field">
+          <label>RAM Budget MB (optional)</label>
+          <input type="number" id="opt-ram-budget" placeholder="e.g. 512" min="0" />
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;justify-content:flex-end;margin-bottom:14px;">
+        <button id="btn-preview-optimize">Refresh Preview</button>
+        <button id="btn-apply-optimize" class="danger">Disable Candidates</button>
+      </div>
+      <div id="optimize-summary" class="muted" style="margin-bottom:10px;"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Server</th>
+              <th>Client</th>
+              <th>Reason</th>
+              <th>RAM Saved</th>
+              <th>Tokens Saved</th>
+            </tr>
+          </thead>
+          <tbody id="optimize-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tools Modal -->
+  <div id="tools-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="tools-modal-title" style="margin:0;">Tool Breakdown</h3>
+        <button id="btn-close-tools" class="sm">Close</button>
+      </div>
+      <div id="tools-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    const state = {
+      overview: null,
+      servers: [],
+      processes: [],
+      profiles: [],
+      lastPreview: null,
+    };
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => el.classList.add('hidden'), 3000);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Request failed');
+      return data;
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    async function runSafe(fn) {
+      try {
+        await fn();
+      } catch (err) {
+        showToast(err && err.message ? err.message : String(err));
+      }
+    }
+
+    function formatAgo(ts) {
+      if (!ts) return 'never';
+      const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+      if (diff < 60) return diff + 's ago';
+      if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
+      if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
+      return Math.floor(diff / 86400) + 'd ago';
+    }
+
+    function renderKpis() {
+      const o = state.overview;
+      if (!o) return;
+      const mostUsed = o.mostUsedServer
+        ? `${escapeHtml(o.mostUsedServer.serverName)} (${o.mostUsedServer.totalCalls} calls)`
+        : 'None yet';
+
+      document.getElementById('kpi-grid').innerHTML = `
+        <div class="card">
+          <div class="kpi-label">Most Used Server</div>
+          <div class="kpi-value" style="font-size:18px;">${mostUsed}</div>
+          <div class="kpi-sub">${o.mostUsedServer ? escapeHtml(o.mostUsedServer.clientId) : 'Wrap servers to track'}</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Active / Unwrapped RAM</div>
+          <div class="kpi-value">${o.totalActiveRamMb.toFixed(1)} MB</div>
+          <div class="kpi-sub">${o.runningCount} running, ${o.unwrappedCount} unwrapped</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">RAM Saved (Sleep + Disabled)</div>
+          <div class="kpi-value" style="color:var(--green);">${o.totalSavedRamMb.toFixed(1)} MB</div>
+          <div class="kpi-sub">${o.sleepingCount} sleeping, ${o.disabledCount} disabled</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Potential Extra Savings</div>
+          <div class="kpi-value" style="color:var(--amber);">${o.potentialRamSavingsMb.toFixed(1)} MB</div>
+          <div class="kpi-sub">${o.pruneCandidateCount} idle servers (~${o.potentialTokenSavings} tokens)</div>
+        </div>
+      `;
+    }
+
+    function renderChart() {
+      const top = state.servers.slice(0, 8);
+      const maxScore = Math.max(1, ...top.map((s) => s.frecencyScore));
+      const container = document.getElementById('ranking-chart');
+      document.getElementById('chart-subtitle').textContent = `${state.servers.length} total servers`;
+
+      if (top.length === 0) {
+        container.innerHTML = '<div class="muted">No MCP servers found. Click "Rescan Clients".</div>';
+        return;
+      }
+
+      container.innerHTML = top
+        .map((item) => {
+          const pct = Math.max(3, Math.round((item.frecencyScore / maxScore) * 100));
+          return `
+            <div class="chart-row">
+              <div class="chart-label" title="${escapeHtml(item.server.id)}">
+                ${escapeHtml(item.server.serverName)} <span class="muted">(${escapeHtml(item.server.clientId)})</span>
+              </div>
+              <div class="bar-track">
+                <div class="bar-fill-frecency" style="width:${pct}%"></div>
+              </div>
+              <div class="muted" style="text-align:right;">
+                ${item.frecencyScore.toFixed(2)} · ${item.ramMb.toFixed(0)}MB
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    function renderClientFilter() {
+      const sel = document.getElementById('client-filter');
+      const current = sel.value;
+      const clients = [...new Set(state.servers.map((s) => s.server.clientId))].sort();
+      sel.innerHTML =
+        '<option value="">All clients</option>' +
+        clients.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+      sel.value = current;
+    }
+
+    function renderServersTable() {
+      const q = document.getElementById('search-input').value.trim().toLowerCase();
+      const clientFilter = document.getElementById('client-filter').value;
+      const tierFilter = document.getElementById('tier-filter').value;
+
+      const filtered = state.servers.filter((item) => {
+        if (clientFilter && item.server.clientId !== clientFilter) return false;
+        if (tierFilter && item.tier !== tierFilter) return false;
+        if (q) {
+          const hay = `${item.server.serverName} ${item.server.clientId} ${item.server.id}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const tbody = document.getElementById('servers-tbody');
+      if (filtered.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="9" class="muted">No matching servers.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = filtered
+        .map((item, idx) => {
+          const s = item.server;
+          const stateLabel =
+            item.runtimeState === 'sleeping'
+              ? 'Sleeping (0MB)'
+              : item.runtimeState.charAt(0).toUpperCase() + item.runtimeState.slice(1);
+          const pinBadge = s.pinned ? '<span class="badge pin">PINNED</span>' : '';
+          const ramText = item.ramEstimated ? `~${item.ramMb.toFixed(0)} MB` : `${item.ramMb.toFixed(1)} MB`;
+          const encId = encodeURIComponent(s.id);
+          const safeName = escapeHtml(s.serverName);
+
+          return `
+            <tr>
+              <td>${idx + 1}</td>
+              <td>
+                <strong>${safeName}</strong>${pinBadge}
+                <div class="muted">${escapeHtml(s.transport)} · tier: ${escapeHtml(item.tier)}</div>
+              </td>
+              <td>${escapeHtml(s.clientId)}</td>
+              <td><span class="badge ${escapeHtml(item.runtimeState)}">${escapeHtml(stateLabel)}</span></td>
+              <td>${item.calls7d} / ${item.totalCalls}<div class="muted">${formatAgo(item.lastUsedAt)}</div></td>
+              <td><strong>${item.frecencyScore.toFixed(2)}</strong></td>
+              <td>${ramText}</td>
+              <td>~${item.estimatedTokens}</td>
+              <td>
+                <div class="actions">
+                  <button class="sm" data-action="toggle-enable" data-id="${encId}" data-flag="${s.enabled}">${s.enabled ? 'Disable' : 'Enable'}</button>
+                  <button class="sm" data-action="toggle-pin" data-id="${encId}" data-flag="${s.pinned}">${s.pinned ? 'Unpin' : 'Pin'}</button>
+                  ${s.transport === 'stdio' ? `<button class="sm" data-action="toggle-wrap" data-id="${encId}" data-flag="${s.wrapped}">${s.wrapped ? 'Unwrap' : 'Wrap'}</button>` : ''}
+                  <button class="sm" data-action="open-tools" data-id="${encId}" data-name="${safeName}">Tools</button>
+                </div>
+              </td>
+            </tr>
+          `;
+        })
+        .join('');
+    }
+
+    function renderProcesses() {
+      const tbody = document.getElementById('processes-tbody');
+      if (state.processes.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" class="muted">No active proxy processes recorded.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = state.processes
+        .map((p) => {
+          const status = p.orphan
+            ? '<span class="badge disabled">ORPHAN</span>'
+            : p.stale
+              ? '<span class="badge unwrapped">STALE</span>'
+              : `<span class="badge ${escapeHtml(p.state)}">${escapeHtml(p.state)}</span>`;
+          return `
+            <tr>
+              <td>${escapeHtml(p.serverId)}</td>
+              <td>${status}</td>
+              <td>${p.proxyPid} (${p.proxyAlive ? 'alive' : 'dead'})</td>
+              <td>${p.childPid ?? '-'} ${p.childPid ? (p.childAlive ? '(alive)' : '(dead)') : ''}</td>
+              <td>${p.tree.totalRssMb.toFixed(1)} MB</td>
+              <td>${p.tree.processCount}</td>
+              <td>${formatAgo(p.lastActivityAt)}</td>
+            </tr>
+          `;
+        })
+        .join('');
+    }
+
+    function renderProfiles() {
+      const tbody = document.getElementById('profiles-tbody');
+      if (state.profiles.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" class="muted">No profiles saved yet.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = state.profiles
+        .map((p) => {
+          const enc = encodeURIComponent(p.name);
+          return `
+            <tr>
+              <td><strong>${escapeHtml(p.name)}</strong></td>
+              <td>${p.serverIds.length} servers</td>
+              <td>${formatAgo(p.createdAt)}</td>
+              <td class="actions">
+                <button class="sm primary" data-action="apply-profile" data-name="${enc}">Apply</button>
+                <button class="sm danger" data-action="delete-profile" data-name="${enc}">Delete</button>
+              </td>
+            </tr>
+          `;
+        })
+        .join('');
+    }
+
+    async function refreshAll() {
+      const [overview, serversData, procsData, profilesData] = await Promise.all([
+        api('/api/overview'),
+        api('/api/servers'),
+        api('/api/processes'),
+        api('/api/profiles'),
+      ]);
+      state.overview = overview;
+      state.servers = serversData.servers;
+      state.processes = procsData.processes;
+      state.profiles = profilesData.profiles;
+      renderKpis();
+      renderChart();
+      renderClientFilter();
+      renderServersTable();
+      renderProcesses();
+      renderProfiles();
+    }
+
+    async function toggleEnable(encId, enabled) {
+      await api(`/api/servers/${encId}/${enabled ? 'disable' : 'enable'}`, { method: 'POST' });
+      showToast(enabled ? 'Server disabled' : 'Server enabled');
+      await refreshAll();
+    }
+
+    async function togglePin(encId, pinned) {
+      await api(`/api/servers/${encId}/${pinned ? 'unpin' : 'pin'}`, { method: 'POST' });
+      showToast(pinned ? 'Server unpinned' : 'Server pinned');
+      await refreshAll();
+    }
+
+    async function toggleWrap(encId, wrapped) {
+      await api(`/api/servers/${encId}/${wrapped ? 'unwrap' : 'wrap'}`, { method: 'POST' });
+      showToast(wrapped ? 'Restored original command' : 'Wrapped with MCP Pulse proxy');
+      await refreshAll();
+    }
+
+    async function openToolsModal(encId, name) {
+      const data = await api(`/api/servers/${encId}/tools`);
+      document.getElementById('tools-modal-title').textContent = `Tools: ${name}`;
+      const body = document.getElementById('tools-modal-body');
+
+      const usageHtml = data.tools.length
+        ? `<table><thead><tr><th>Tool / Resource</th><th>Calls</th><th>Avg ms</th><th>Last Used</th></tr></thead><tbody>` +
+          data.tools
+            .map(
+              (t) =>
+                `<tr><td>${escapeHtml(t.toolName)}</td><td>${t.callCount}</td><td>${t.avgDurationMs ?? '-'}</td><td>${formatAgo(t.lastUsedAt)}</td></tr>`
+            )
+            .join('') +
+          `</tbody></table>`
+        : '<p class="muted">No tool calls recorded yet.</p>';
+
+      const schemaHtml = data.cachedToolSchemas.length
+        ? `<h4 style="margin:16px 0 8px;">Cached Tool Schemas (${data.cachedToolSchemas.length})</h4>` +
+          data.cachedToolSchemas
+            .map(
+              (t) =>
+                `<div style="margin-bottom:8px;"><strong>${escapeHtml(t.name)}</strong><div class="muted">${escapeHtml(t.description || '')}</div></div>`
+            )
+            .join('')
+        : '';
+
+      body.innerHTML = usageHtml + schemaHtml;
+      document.getElementById('tools-modal').classList.remove('hidden');
+    }
+
+    async function applyProfile(encName) {
+      await api(`/api/profiles/${encName}/apply`, { method: 'POST' });
+      showToast('Profile applied');
+      await refreshAll();
+    }
+
+    async function deleteProfile(encName) {
+      await api(`/api/profiles/${encName}`, { method: 'DELETE' });
+      showToast('Profile deleted');
+      await refreshAll();
+    }
+
+    function getOptimizeBody() {
+      const inactiveRaw = document.getElementById('opt-inactive-days').value.trim();
+      const minFrecencyRaw = document.getElementById('opt-min-frecency').value.trim();
+      const inactiveDays = inactiveRaw === '' ? 14 : Number(inactiveRaw);
+      const minFrecency = minFrecencyRaw === '' ? 0.25 : Number(minFrecencyRaw);
+      const keepTopRaw = document.getElementById('opt-keep-top').value.trim();
+      const ramBudgetRaw = document.getElementById('opt-ram-budget').value.trim();
+      return {
+        inactiveDays,
+        minFrecency,
+        ...(keepTopRaw !== '' ? { keepTop: Number(keepTopRaw) } : {}),
+        ...(ramBudgetRaw !== '' ? { ramBudgetMb: Number(ramBudgetRaw) } : {}),
+      };
+    }
+
+    async function loadOptimizePreview() {
+      const preview = await api('/api/optimize/preview', {
+        method: 'POST',
+        body: JSON.stringify(getOptimizeBody()),
+      });
+      state.lastPreview = preview;
+      document.getElementById('optimize-summary').textContent =
+        `${preview.candidates.length} server(s) selected to disable · Est. RAM saved: ${preview.totalRamSavedMb.toFixed(1)} MB · Context tokens saved: ~${preview.totalTokensSaved}`;
+
+      const tbody = document.getElementById('optimize-tbody');
+      if (preview.candidates.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">No idle/unused servers match these thresholds.</td></tr>';
+      } else {
+        tbody.innerHTML = preview.candidates
+          .map(
+            (c) => `
+              <tr>
+                <td><strong>${escapeHtml(c.serverName)}</strong></td>
+                <td>${escapeHtml(c.clientId)}</td>
+                <td>${escapeHtml(c.reason)}</td>
+                <td>${c.ramMb.toFixed(1)} MB</td>
+                <td>~${c.estimatedTokens}</td>
+              </tr>
+            `
+          )
+          .join('');
+      }
+    }
+
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        const tab = btn.dataset.tab;
+        ['servers', 'processes', 'profiles'].forEach((t) => {
+          document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
+        });
+      });
+    });
+
+    document.getElementById('search-input').addEventListener('input', renderServersTable);
+    document.getElementById('client-filter').addEventListener('change', renderServersTable);
+    document.getElementById('tier-filter').addEventListener('change', renderServersTable);
+
+    document.getElementById('servers-tbody').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const encId = btn.dataset.id;
+      const flag = btn.dataset.flag === 'true';
+      runSafe(async () => {
+        if (action === 'toggle-enable') await toggleEnable(encId, flag);
+        else if (action === 'toggle-pin') await togglePin(encId, flag);
+        else if (action === 'toggle-wrap') await toggleWrap(encId, flag);
+        else if (action === 'open-tools') await openToolsModal(encId, btn.dataset.name || '');
+      });
+    });
+
+    document.getElementById('profiles-tbody').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const encName = btn.dataset.name;
+      runSafe(async () => {
+        if (action === 'apply-profile') await applyProfile(encName);
+        else if (action === 'delete-profile') await deleteProfile(encName);
+      });
+    });
+
+    document.getElementById('btn-scan').addEventListener('click', () => {
+      runSafe(async () => {
+        const res = await api('/api/scan', { method: 'POST' });
+        showToast(`Scanned ${res.clientsFound.length} client(s), ${res.serverCount} server(s)`);
+        await refreshAll();
+      });
+    });
+
+    document.getElementById('btn-open-optimize').addEventListener('click', () => {
+      runSafe(async () => {
+        await loadOptimizePreview();
+        document.getElementById('optimize-modal').classList.remove('hidden');
+      });
+    });
+
+    document.getElementById('btn-close-optimize').addEventListener('click', () => {
+      document.getElementById('optimize-modal').classList.add('hidden');
+    });
+
+    document.getElementById('btn-preview-optimize').addEventListener('click', () => {
+      runSafe(loadOptimizePreview);
+    });
+
+    document.getElementById('btn-apply-optimize').addEventListener('click', () => {
+      runSafe(async () => {
+        const res = await api('/api/optimize/apply', {
+          method: 'POST',
+          body: JSON.stringify(getOptimizeBody()),
+        });
+        document.getElementById('optimize-modal').classList.add('hidden');
+        showToast(`Disabled ${res.disabledIds.length} server(s), saved ~${res.totalRamSavedMb.toFixed(1)} MB`);
+        await refreshAll();
+      });
+    });
+
+    document.getElementById('btn-close-tools').addEventListener('click', () => {
+      document.getElementById('tools-modal').classList.add('hidden');
+    });
+
+    document.getElementById('btn-clean-zombies').addEventListener('click', () => {
+      runSafe(async () => {
+        const res = await api('/api/processes/clean', { method: 'POST' });
+        showToast(`Killed ${res.killedOrphans.length} orphan(s), cleared ${res.clearedStaleEntries.length} stale row(s)`);
+        await refreshAll();
+      });
+    });
+
+    document.getElementById('btn-save-profile').addEventListener('click', () => {
+      runSafe(async () => {
+        const input = document.getElementById('profile-name-input');
+        const name = input.value.trim();
+        if (!name) return showToast('Enter a profile name');
+        await api('/api/profiles', { method: 'POST', body: JSON.stringify({ name }) });
+        input.value = '';
+        showToast(`Saved profile "${name}"`);
+        await refreshAll();
+      });
+    });
+
+    refreshAll().catch((err) => showToast(err.message));
+  </script>
+</body>
+</html>

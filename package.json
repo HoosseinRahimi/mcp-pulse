@@ -1,0 +1,51 @@
+{
+  "name": "mcp-pulse",
+  "version": "0.1.0",
+  "description": "MCP server manager: tracks usage via transparent stdio proxy, ranks servers by frecency & RAM/token cost, lazy-spawns/auto-sleeps processes, and disables idle servers to save RAM.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "mcp-pulse": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "skill"
+  ],
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ram",
+    "optimizer",
+    "proxy",
+    "cli",
+    "claude",
+    "cursor"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HoosseinRahimi/mcp-pulse.git"
+  },
+  "homepage": "https://github.com/HoosseinRahimi/mcp-pulse#readme",
+  "bugs": {
+    "url": "https://github.com/HoosseinRahimi/mcp-pulse/issues"
+  },
+  "scripts": {
+    "build": "tsc && node -e \"const fs=require('fs');fs.mkdirSync('dist/ui',{recursive:true});fs.copyFileSync('src/ui/index.html','dist/ui/index.html');\"",
+    "test": "node --test --import tsx tests/*.test.ts",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "commander": "^12.1.0",
+    "picocolors": "^1.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
