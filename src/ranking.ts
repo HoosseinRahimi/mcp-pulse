@@ -15,6 +15,18 @@ import type {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** Frecency halves every 7 days, so older events are numerically irrelevant. */
+const FRECENCY_WINDOW_DAYS = 60;
+
+/**
+ * Only wrapped servers report usage: stdio servers need the proxy to record calls,
+ * and remote servers need the HTTP relay to be measurable at all. For anything else
+ * the optimizer sees silence rather than evidence.
+ */
+export function isMeasurableServer(server: ServerRecord): boolean {
+  return server.wrapped;
+}
+
 export function estimateDefaultRamMb(server: ServerRecord): { ramMb: number; isEstimated: boolean } {
   if (server.lastSeenRamMb !== null && server.lastSeenRamMb >= 0) {
     return { ramMb: Math.round(server.lastSeenRamMb * 10) / 10, isEstimated: false };
@@ -41,14 +53,13 @@ export function computeFrecency(
 ): number {
   let score = 0;
   for (const ev of events) {
+    // Only real consumption counts. `initialize`/`tools/list` and any other
+    // protocol traffic never reach the model's context, so they score zero.
+    const methodWeight =
+      ev.method === 'tools/call' ? 1.0 : ev.method === 'resources/read' || ev.method === 'prompts/get' ? 0.7 : 0;
+    if (methodWeight === 0) continue;
     const ageDays = Math.max(0, (nowMs - ev.createdAt) / DAY_MS);
-    const weight =
-      ev.method === 'tools/call'
-        ? 1.0
-        : ev.method === 'resources/read' || ev.method === 'prompts/get'
-          ? 0.7
-          : 0.2;
-    score += weight * Math.pow(0.5, ageDays / halfLifeDays);
+    score += methodWeight * Math.pow(0.5, ageDays / halfLifeDays);
   }
   return Math.round(score * 1000) / 1000;
 }
@@ -58,8 +69,7 @@ function deriveRuntimeState(
   activeProc: ActiveProcessRecord | null
 ): ServerRuntimeState {
   if (!server.enabled) return 'disabled';
-  if (server.transport === 'remote') return 'remote';
-  if (!server.wrapped) return 'unwrapped';
+  if (!server.wrapped) return server.transport === 'remote' ? 'remote' : 'unwrapped';
   if (
     activeProc &&
     (activeProc.state === 'running' || activeProc.state === 'starting') &&
@@ -96,37 +106,28 @@ export function rankServers(db: PulseDb, nowMs: number = Date.now()): RankedServ
     activeMap.set(p.serverId, p);
   }
 
-  const allEvents = db.getUsageEvents();
+  const cutoff7d = nowMs - 7 * DAY_MS;
+  const cutoff30d = nowMs - 30 * DAY_MS;
+
+  // Aggregated in SQL so ranking never loads the whole usage history into memory.
+  const callStats = db.getCallStats(cutoff7d, cutoff30d);
+  const toolStats = db.getToolBreakdownForAll(5);
+
+  const recentEvents = db.getUsageEvents(undefined, nowMs - FRECENCY_WINDOW_DAYS * DAY_MS);
   const eventsByServer = new Map<string, UsageEventRecord[]>();
-  for (const ev of allEvents) {
+  for (const ev of recentEvents) {
     const list = eventsByServer.get(ev.serverId) ?? [];
     list.push(ev);
     eventsByServer.set(ev.serverId, list);
   }
 
-  const cutoff7d = nowMs - 7 * DAY_MS;
-  const cutoff30d = nowMs - 30 * DAY_MS;
-
   const ranked: RankedServer[] = servers.map((server) => {
+    const stats = callStats.get(server.id);
     const events = eventsByServer.get(server.id) ?? [];
-    const callEvents = events.filter(
-      (e) =>
-        e.method === 'tools/call' ||
-        e.method === 'resources/read' ||
-        e.method === 'prompts/get'
-    );
-
-    let calls7d = 0;
-    let calls30d = 0;
-    let lastUsedAt: number | null = null;
-
-    for (const ev of callEvents) {
-      if (ev.createdAt >= cutoff7d) calls7d++;
-      if (ev.createdAt >= cutoff30d) calls30d++;
-      if (lastUsedAt === null || ev.createdAt > lastUsedAt) {
-        lastUsedAt = ev.createdAt;
-      }
-    }
+    const calls7d = stats?.calls7d ?? 0;
+    const calls30d = stats?.calls30d ?? 0;
+    const totalCalls = stats?.totalCalls ?? 0;
+    const lastUsedAt = stats?.lastUsedAt ?? null;
 
     const frecencyScore = computeFrecency(events, nowMs);
     const { ramMb, isEstimated } = estimateDefaultRamMb(server);
@@ -143,7 +144,7 @@ export function rankServers(db: PulseDb, nowMs: number = Date.now()): RankedServ
       server,
       calls7d,
       calls30d,
-      totalCalls: callEvents.length,
+      totalCalls,
       lastUsedAt,
       frecencyScore,
       ramMb,
@@ -152,7 +153,7 @@ export function rankServers(db: PulseDb, nowMs: number = Date.now()): RankedServ
       runtimeState,
       tier,
       disableScore,
-      topTools: db.getToolBreakdown(server.id).slice(0, 5),
+      topTools: toolStats.get(server.id) ?? [],
       activeProcess,
     };
   });
@@ -179,13 +180,18 @@ export function previewOptimization(
   const enabledServers = ranked.filter((r) => r.server.enabled);
   const alreadyDisabledCount = ranked.length - enabledServers.length;
 
+  // Never propose disabling a server we cannot observe: an absence of recorded
+  // calls is only evidence when the server actually reports calls.
+  const measurableServers = enabledServers.filter((item) => isMeasurableServer(item.server));
+  const unmeasuredCount = enabledServers.length - measurableServers.length;
+
   const selectedIds = new Set<string>();
   const reasons = new Map<string, string>();
 
   const inactiveCutoff = nowMs - options.inactiveDays * DAY_MS;
 
   // Pass 1: Inactivity & low frecency candidates (never touch pinned servers)
-  for (const item of enabledServers) {
+  for (const item of measurableServers) {
     if (item.server.pinned) continue;
 
     if (item.lastUsedAt === null && item.totalCalls === 0) {
@@ -216,7 +222,7 @@ export function previewOptimization(
   }
 
   const getKept = (): RankedServer[] =>
-    enabledServers.filter((item) => !selectedIds.has(item.server.id));
+    measurableServers.filter((item) => !selectedIds.has(item.server.id));
 
   // Pass 2: Enforce keepTop if specified (among unpinned servers, keep top N overall)
   if (options.keepTop !== undefined && options.keepTop >= 0) {
@@ -298,6 +304,7 @@ export function previewOptimization(
     totalTokensSaved,
     keptCount: enabledServers.length - candidates.length,
     disabledCount: alreadyDisabledCount + candidates.length,
+    unmeasuredCount,
   };
 }
 

@@ -6,12 +6,16 @@ import {
   disableServer,
   enableServer,
   getDefaultCliEntryPath,
+  listBackups,
+  restoreBackup,
   scanAllClients,
   unwrapServer,
   wrapServer,
 } from './clients.js';
 import { startDashboardServer } from './dashboard.js';
 import { PulseDb } from './db.js';
+import { refreshThenDiagnose } from './doctor.js';
+import { runHttpProxy } from './http-proxy.js';
 import {
   findAndCleanOrphanedProcesses,
   getProcessTreeUsage,
@@ -20,7 +24,7 @@ import {
 } from './process-monitor.js';
 import { runStdioProxy } from './proxy.js';
 import { applyOptimization, previewOptimization, rankServers } from './ranking.js';
-import type { ClientId, RankedServer } from './types.js';
+import type { ClientId } from './types.js';
 
 function parseNonNegativeNumber(value: string): number {
   const num = Number(value);
@@ -73,7 +77,11 @@ function stripAnsi(str: string): string {
   return str.replace(/\x1B\[[0-9;]*m/g, '');
 }
 
-function formatStateBadge(item: RankedServer): string {
+function printJson(payload: unknown): void {
+  console.log(JSON.stringify(payload, null, 2));
+}
+
+function formatStateBadge(item: ReturnType<typeof rankServers>[number]): string {
   switch (item.runtimeState) {
     case 'running':
       return pc.green('running');
@@ -88,7 +96,59 @@ function formatStateBadge(item: RankedServer): string {
   }
 }
 
-function printRankedReport(db: PulseDb): void {
+function buildRankedPayload(db: PulseDb): Record<string, unknown> {
+  const ranked = rankServers(db);
+  const settings = db.getSettings();
+  const preview = previewOptimization(db, {
+    inactiveDays: settings.inactiveDays,
+    minFrecency: settings.minFrecency,
+  });
+  const mostUsed = ranked.find((r) => r.totalCalls > 0) ?? null;
+
+  return {
+    servers: ranked.map((item) => ({
+      id: item.server.id,
+      clientId: item.server.clientId,
+      serverName: item.server.serverName,
+      transport: item.server.transport,
+      tier: item.tier,
+      runtimeState: item.runtimeState,
+      enabled: item.server.enabled,
+      wrapped: item.server.wrapped,
+      pinned: item.server.pinned,
+      calls7d: item.calls7d,
+      calls30d: item.calls30d,
+      totalCalls: item.totalCalls,
+      lastUsedAt: item.lastUsedAt,
+      frecencyScore: item.frecencyScore,
+      ramMb: item.ramMb,
+      ramEstimated: item.ramEstimated,
+      estimatedTokens: item.estimatedTokens,
+      disableScore: item.disableScore,
+      topTools: item.topTools,
+    })),
+    mostUsedServer: mostUsed
+      ? {
+          id: mostUsed.server.id,
+          totalCalls: mostUsed.totalCalls,
+          frecencyScore: mostUsed.frecencyScore,
+        }
+      : null,
+    potentialSavings: {
+      ramMb: preview.totalRamSavedMb,
+      tokens: preview.totalTokensSaved,
+      candidateCount: preview.candidates.length,
+    },
+    unmeasuredCount: preview.unmeasuredCount,
+  };
+}
+
+function printRankedReport(db: PulseDb, asJson = false): void {
+  if (asJson) {
+    printJson(buildRankedPayload(db));
+    return;
+  }
+
   const ranked = rankServers(db);
   if (ranked.length === 0) {
     console.log(pc.yellow('No MCP servers discovered yet. Run "mcp-pulse scan".'));
@@ -139,6 +199,13 @@ function printRankedReport(db: PulseDb): void {
   console.log(
     `${pc.bold('Potential savings:')} ${pc.green(`${preview.totalRamSavedMb.toFixed(1)} MB`)} RAM & ~${preview.totalTokensSaved} context tokens across ${preview.candidates.length} idle server(s). Run ${pc.cyan('mcp-pulse optimize')} to preview.`
   );
+  if (preview.unmeasuredCount > 0) {
+    console.log(
+      pc.dim(
+        `${preview.unmeasuredCount} enabled server(s) have no usage data (not wrapped) and are never auto-disabled.`
+      )
+    );
+  }
 }
 
 const program = new Command();
@@ -146,15 +213,24 @@ const program = new Command();
 program
   .name('mcp-pulse')
   .description('Rank MCP servers by usage, sleep idle processes, and save RAM')
-  .version('0.1.0');
+  .version('0.2.0');
+
 
 program
   .command('scan')
   .description('Discover MCP servers across supported client config files')
-  .action(() => {
+  .option('--json', 'Print machine-readable JSON', false)
+  .action((opts: { json?: boolean }) => {
     const db = new PulseDb();
     try {
       const summary = scanAllClients(db);
+      if (opts.json) {
+        printJson({
+          clientsFound: summary.clientsFound,
+          ...buildRankedPayload(db),
+        });
+        return;
+      }
       if (summary.clientsFound.length === 0) {
         console.log(pc.yellow('No supported MCP client config files found.'));
         return;
@@ -170,11 +246,11 @@ program
     }
   });
 
-const rankAction = () => {
+const rankAction = (opts: { json?: boolean }) => {
   const db = new PulseDb();
   try {
     scanAllClients(db);
-    printRankedReport(db);
+    printRankedReport(db, opts.json === true);
   } finally {
     db.close();
   }
@@ -183,27 +259,32 @@ const rankAction = () => {
 program
   .command('rank')
   .description('Rank MCP servers by frecency, usage count, RAM, and token footprint')
+  .option('--json', 'Print machine-readable JSON', false)
   .action(rankAction);
 
 program
   .command('status')
   .description('Alias for rank')
+  .option('--json', 'Print machine-readable JSON', false)
   .action(rankAction);
 
 program
   .command('wrap [serverId]')
-  .description('Wrap stdio MCP server(s) with mcp-pulse proxy for tracking & lazy-sleep')
-  .option('--all', 'Wrap all stdio servers')
+  .description('Wrap stdio or remote MCP server(s) with mcp-pulse for tracking & lazy-sleep')
+  .option('--all', 'Wrap all wrappable servers')
   .option('--client <client>', 'Filter by client ID when using --all')
   .action((serverId: string | undefined, opts: { all?: boolean; client?: string }) => {
     const db = new PulseDb();
     try {
       scanAllClients(db);
       const cliPath = getDefaultCliEntryPath();
+      const wrappable = (s: ReturnType<typeof db.listServers>[number]): boolean =>
+        s.transport === 'stdio' ? Boolean(s.command) : Boolean(s.url);
+
       if (opts.all) {
         const targets = db
           .listServers(opts.client as ClientId | undefined)
-          .filter((s) => s.transport === 'stdio');
+          .filter((s) => wrappable(s));
         let wrappedCount = 0;
         for (const s of targets) {
           const res = wrapServer(db, s.id, cliPath);
@@ -212,7 +293,7 @@ program
             console.log(`${pc.green('Wrapped')} ${s.id}${res.reason ? pc.dim(` (${res.reason})`) : ''}`);
           }
         }
-        console.log(pc.bold(`Done: ${wrappedCount} stdio server(s) wrapped.`));
+        console.log(pc.bold(`Done: ${wrappedCount} server(s) wrapped.`));
         return;
       }
 
@@ -329,6 +410,7 @@ program
   .option('--ram-budget <mb>', 'Enforce maximum total MCP RAM budget in MB', parseNonNegativeNumber)
   .option('--max-active <n>', 'Maximum enabled servers', parseNonNegativeNumber)
   .option('--client <client>', 'Only optimize servers for a specific client')
+  .option('--json', 'Print machine-readable JSON', false)
   .action(
     (opts: {
       apply?: boolean;
@@ -338,6 +420,7 @@ program
       ramBudget?: number;
       maxActive?: number;
       client?: string;
+      json?: boolean;
     }) => {
       const db = new PulseDb();
       try {
@@ -352,8 +435,22 @@ program
           clientFilter: opts.client as ClientId | undefined,
         });
 
+        const applied = opts.apply ? applyOptimization(db, preview) : null;
+
+        if (opts.json) {
+          printJson({ dryRun: !opts.apply, preview, applied });
+          return;
+        }
+
         if (preview.candidates.length === 0) {
           console.log(pc.green('All enabled MCP servers look healthy — nothing to disable.'));
+          if (preview.unmeasuredCount > 0) {
+            console.log(
+              pc.dim(
+                `${preview.unmeasuredCount} server(s) have no usage data yet; wrap them to make them measurable.`
+              )
+            );
+          }
           return;
         }
 
@@ -371,13 +468,19 @@ program
         console.log(
           `Projected savings: ${pc.green(`${preview.totalRamSavedMb.toFixed(1)} MB`)} RAM, ~${preview.totalTokensSaved} context tokens (${preview.keptCount} server(s) kept enabled).`
         );
+        if (preview.unmeasuredCount > 0) {
+          console.log(
+            pc.dim(
+              `${preview.unmeasuredCount} enabled server(s) have no usage data (not wrapped) and are never auto-disabled.`
+            )
+          );
+        }
 
-        if (!opts.apply) {
+        if (!applied) {
           console.log(pc.dim('Dry-run only. Re-run with --apply to disable these servers.'));
           return;
         }
 
-        const applied = applyOptimization(db, preview);
         console.log(
           pc.green(
             `Applied! Disabled ${applied.disabledIds.length} server(s), saved ~${applied.totalRamSavedMb.toFixed(1)} MB RAM.`
@@ -389,19 +492,26 @@ program
     }
   );
 
+
 program
   .command('ps')
   .description('List live proxied MCP processes (running vs sleeping) and tree RAM')
-  .action(async () => {
+  .option('--json', 'Print machine-readable JSON', false)
+  .action(async (opts: { json?: boolean }) => {
     const db = new PulseDb();
     try {
       const active = db.listActiveProcesses();
       if (active.length === 0) {
+        if (opts.json) {
+          printJson({ processes: [] });
+          return;
+        }
         console.log(pc.dim('No active mcp-pulse proxy processes running.'));
         return;
       }
       const snapshot = await snapshotProcesses();
       const rows: string[][] = [];
+      const payload: Array<Record<string, unknown>> = [];
       for (const proc of active) {
         const proxyAlive = isPidAlive(proc.proxyPid);
         const childAlive = proc.childPid ? isPidAlive(proc.childPid) : false;
@@ -415,6 +525,7 @@ program
             : !proxyAlive
               ? pc.yellow('STALE')
               : proc.state;
+        payload.push({ ...proc, proxyAlive, childAlive, tree });
         rows.push([
           proc.serverId,
           stateLabel,
@@ -423,6 +534,10 @@ program
           `${tree.totalRssMb.toFixed(1)} MB`,
           String(tree.processCount),
         ]);
+      }
+      if (opts.json) {
+        printJson({ processes: payload });
+        return;
       }
       console.log(
         formatTable(['Server ID', 'State', 'Proxy PID', 'Child PID', 'Tree RSS', 'Procs'], rows)
@@ -435,15 +550,89 @@ program
 program
   .command('clean-zombies')
   .description('Kill orphaned MCP child processes and clear stale entries')
-  .action(async () => {
+  .option('--json', 'Print machine-readable JSON', false)
+  .action(async (opts: { json?: boolean }) => {
     const db = new PulseDb();
     try {
       const result = await findAndCleanOrphanedProcesses(db, false);
+      if (opts.json) {
+        printJson(result);
+        return;
+      }
       console.log(
         `Killed ${result.killedOrphans.length} orphaned process tree(s), cleared ${result.clearedStaleEntries.length} stale state entry(ies).`
       );
     } finally {
       db.close();
+    }
+  });
+
+program
+  .command('doctor')
+  .description('Check runtime, local state, client configs and wrapped entries')
+  .option('--json', 'Print machine-readable JSON', false)
+  .action((opts: { json?: boolean }) => {
+    const db = new PulseDb();
+    try {
+      const report = refreshThenDiagnose(db);
+      if (opts.json) {
+        printJson(report);
+        return;
+      }
+      for (const check of report.checks) {
+        const badge =
+          check.status === 'ok'
+            ? pc.green('ok  ')
+            : check.status === 'warn'
+              ? pc.yellow('warn')
+              : pc.red('fail');
+        console.log(`${badge}  ${check.name}: ${check.detail}`);
+      }
+      console.log('');
+      console.log(
+        report.ok
+          ? pc.green('No blocking problems found.')
+          : pc.red('Blocking problems found — see the "fail" lines above.')
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+const backupsCmd = program.command('backups').description('Inspect timestamped config backups');
+
+backupsCmd
+  .command('list')
+  .description('List backups (newest first)')
+  .option('--json', 'Print machine-readable JSON', false)
+  .action((opts: { json?: boolean }) => {
+    const backups = listBackups();
+    if (opts.json) {
+      printJson({ backups });
+      return;
+    }
+    if (backups.length === 0) {
+      console.log(pc.dim('No backups yet. Any config edit creates one automatically.'));
+      return;
+    }
+    const rows = backups.map((b) => [
+      b.file,
+      b.clientId,
+      new Date(b.createdAt).toISOString(),
+      `${(b.sizeBytes / 1024).toFixed(1)} KB`,
+    ]);
+    console.log(formatTable(['Backup', 'Client', 'Created', 'Size'], rows));
+  });
+
+program
+  .command('restore <backup>')
+  .description('Restore a client config from a backup file (current file is backed up first)')
+  .action((backup: string) => {
+    const result = restoreBackup(backup);
+    console.log(`${pc.green('Restored')} ${result.configPath}`);
+    console.log(pc.dim(`from ${result.backupPath} (${result.serverCount} server(s) in the file)`));
+    if (result.safetyBackup) {
+      console.log(pc.dim(`Previous contents saved to ${result.safetyBackup}`));
     }
   });
 
@@ -537,16 +726,18 @@ program
     const db = new PulseDb();
     scanAllClients(db);
     const handle = await startDashboardServer(db, opts.port);
-    console.log(`${pc.bold(pc.cyan('MCP Pulse Dashboard'))} running at ${pc.underline(handle.url)}`);
-    console.log(pc.dim('Press Ctrl+C to stop.'));
+    console.log(`${pc.bold(pc.cyan('MCP Pulse Dashboard'))} running at ${pc.underline(handle.openUrl)}`);
+    console.log(
+      pc.dim('The URL above carries this session\'s access token; open it exactly as printed and press Ctrl+C to stop.')
+    );
 
     if (opts.open) {
       if (process.platform === 'win32') {
-        spawn('cmd.exe', ['/c', 'start', '', handle.url], { detached: true, stdio: 'ignore' }).unref();
+        spawn('cmd.exe', ['/c', 'start', '', handle.openUrl], { detached: true, stdio: 'ignore' }).unref();
       } else if (process.platform === 'darwin') {
-        spawn('open', [handle.url], { detached: true, stdio: 'ignore' }).unref();
+        spawn('open', [handle.openUrl], { detached: true, stdio: 'ignore' }).unref();
       } else {
-        spawn('xdg-open', [handle.url], { detached: true, stdio: 'ignore' }).unref();
+        spawn('xdg-open', [handle.openUrl], { detached: true, stdio: 'ignore' }).unref();
       }
     }
 
@@ -561,15 +752,34 @@ program
 
 program
   .command('proxy')
-  .description('Internal transparent stdio proxy invoked by wrapped MCP client configs')
+  .description('Internal transparent proxy invoked by wrapped MCP client configs')
   .requiredOption('--server-id <id>', 'Target server ID (<clientId>:<serverName>)')
   .option('--idle-timeout <sec>', 'Idle sleep timeout in seconds', parseNonNegativeNumber)
   .option('--no-lazy', 'Disable cached-schema lazy spawning')
-  .action(async (opts: { serverId: string; idleTimeout?: number; lazy?: boolean }) => {
+  .action(async (opts: { serverId: string; idleTimeout?: number; lazy?: boolean }, cmd: Command) => {
+    // `--no-lazy` gives commander a default of `true`; only an explicitly passed
+    // flag should override `settings.lazySpawn` from the database.
+    const explicitLazy = cmd.getOptionValueSource('lazy') === 'cli' ? opts.lazy : undefined;
+
+    // Dispatch by transport: remote servers are relayed over HTTP, stdio servers
+    // are spawned and managed locally.
+    let transport: string | null = null;
+    const peek = new PulseDb();
+    try {
+      transport = peek.getServer(opts.serverId)?.transport ?? null;
+    } finally {
+      peek.close();
+    }
+
+    if (transport === 'remote') {
+      await runHttpProxy({ serverId: opts.serverId });
+      return;
+    }
+
     await runStdioProxy({
       serverId: opts.serverId,
       idleTimeoutSec: opts.idleTimeout,
-      lazy: opts.lazy,
+      lazy: explicitLazy,
     });
   });
 

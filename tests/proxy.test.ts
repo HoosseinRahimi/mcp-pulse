@@ -5,12 +5,26 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { scanAllClients, wrapServer } from '../dist/clients.js';
 import { PulseDb } from '../dist/db.js';
 import { isPidAlive } from '../dist/process-monitor.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MOCK_SERVER_PATH = path.resolve(__dirname, 'fixtures', 'mock-mcp-server.mjs');
+const HTTP_FIXTURE_PATH = path.resolve(__dirname, 'fixtures', 'mock-http-mcp-server.mjs');
 const CLI_DIST_PATH = path.resolve(__dirname, '..', 'dist', 'cli.js');
+
+function countBoots(logPath: string): number {
+  try {
+    return fs
+      .readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+}
 
 function createJsonRpcClient(proc: ChildProcessWithoutNullStreams) {
   let buffer = '';
@@ -244,5 +258,118 @@ describe('Transparent Stdio Proxy (Cold Cache, Warm Lazy-Spawn, Idle Auto-Sleep)
     assert.equal((initResp.error as { code: number }).code, -32000);
 
     await clientBroken.close();
+  });
+
+  it('honours settings.lazySpawn=false from the database', async () => {
+    // Warm the cache so a lazy proxy would answer from it without spawning
+    const warmProxy = spawn(
+      process.execPath,
+      [CLI_DIST_PATH, 'proxy', '--server-id', 'cursor:mock', '--idle-timeout', '2'],
+      { env: { ...process.env, MCP_PULSE_HOME: pulseHome }, stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    const warmClient = createJsonRpcClient(warmProxy);
+    await warmClient.request(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '1.0' },
+    });
+    warmClient.notify('notifications/initialized');
+    await warmClient.request(2, 'tools/list');
+    await warmClient.close();
+
+    const bootsBefore = countBoots(bootLogPath);
+    assert.ok(bootsBefore >= 1);
+
+    const settingsDb = new PulseDb(path.join(pulseHome, 'pulse.db'));
+    settingsDb.updateSettings({ lazySpawn: false });
+    settingsDb.close();
+
+    const strictProxy = spawn(
+      process.execPath,
+      [CLI_DIST_PATH, 'proxy', '--server-id', 'cursor:mock', '--idle-timeout', '2'],
+      { env: { ...process.env, MCP_PULSE_HOME: pulseHome }, stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    const strictClient = createJsonRpcClient(strictProxy);
+    const init = await strictClient.request(10, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '1.0' },
+    });
+    assert.ok(init.result);
+    assert.equal(
+      countBoots(bootLogPath),
+      bootsBefore + 1,
+      'lazySpawn=false must spawn the child for initialize instead of serving the cache'
+    );
+    await strictClient.close();
+  });
+
+  it('relays a remote MCP server over HTTP and records its usage', async () => {
+    const httpServer = spawn(process.execPath, [HTTP_FIXTURE_PATH], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const port = await new Promise<number>((resolve, reject) => {
+      let buffer = '';
+      httpServer.stdout.setEncoding('utf8');
+      httpServer.stdout.on('data', (chunk: string) => {
+        buffer += chunk;
+        const match = buffer.match(/PORT:(\d+)/);
+        if (match) resolve(Number(match[1]));
+      });
+      httpServer.once('error', reject);
+      setTimeout(() => reject(new Error('mock HTTP server did not start')), 5000);
+    });
+
+    const remoteCfg = path.join(tmpDir, 'cursor-remote.json');
+    fs.writeFileSync(
+      remoteCfg,
+      JSON.stringify({ mcpServers: { remoteMock: { url: `http://127.0.0.1:${port}` } } }),
+      'utf8'
+    );
+    process.env.MCP_PULSE_CLIENTS_JSON = JSON.stringify({ cursor: remoteCfg });
+
+    const dbPath = path.join(pulseHome, 'pulse.db');
+    const setupDb = new PulseDb(dbPath);
+    scanAllClients(setupDb);
+    const wrapped = wrapServer(setupDb, 'cursor:remoteMock', CLI_DIST_PATH);
+    assert.equal(wrapped.wrapped, true);
+    setupDb.close();
+
+    const proxy = spawn(process.execPath, [CLI_DIST_PATH, 'proxy', '--server-id', 'cursor:remoteMock'], {
+      env: { ...process.env, MCP_PULSE_HOME: pulseHome },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const client = createJsonRpcClient(proxy);
+
+    const init = await client.request(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '1.0' },
+    });
+    assert.equal(
+      (init.result as { serverInfo: { name: string } }).serverInfo.name,
+      'mock-http-mcp-server'
+    );
+    client.notify('notifications/initialized');
+
+    const call = await client.request(2, 'tools/call', {
+      name: 'http_echo',
+      arguments: { text: 'hi' },
+    });
+    assert.equal(
+      (call.result as { content: Array<{ text: string }> }).content[0].text,
+      'http-echo:hi:http_echo'
+    );
+
+    await client.close();
+    httpServer.kill();
+    delete process.env.MCP_PULSE_CLIENTS_JSON;
+
+    const checkDb = new PulseDb(dbPath);
+    const events = checkDb.getUsageEvents('cursor:remoteMock');
+    assert.equal(events.length, 1);
+    assert.equal(events[0].method, 'tools/call');
+    assert.equal(events[0].success, true);
+    checkDb.close();
   });
 });

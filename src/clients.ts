@@ -11,11 +11,31 @@ export interface ClientDefinition {
   label: string;
   configPath: string;
   supportsDisabledFlag: boolean;
+  /**
+   * Dot path inside the config JSON that holds the server map.
+   * Defaults to `['mcpServers']`; project scopes use `['projects', '<dir>', 'mcpServers']`.
+   */
+  serversPath?: string[];
 }
 
 export interface ScanSummary {
   clientsFound: Array<{ id: ClientId; label: string; configPath: string; serverCount: number }>;
   servers: ServerRecord[];
+}
+
+export interface BackupEntry {
+  file: string;
+  path: string;
+  clientId: string;
+  createdAt: number;
+  sizeBytes: number;
+}
+
+export interface RestoreResult {
+  backupPath: string;
+  configPath: string;
+  safetyBackup: string | null;
+  serverCount: number;
 }
 
 interface DisabledVaultEntry {
@@ -24,9 +44,15 @@ interface DisabledVaultEntry {
   configPath: string;
   rawConfig: McpServerConfig;
   disabledAt: number;
+  serversPath?: string[];
 }
 
 type DisabledVault = Record<string, DisabledVaultEntry>;
+
+/** Key added next to a wrapped entry so the original config survives a lost database. */
+export const EMBEDDED_METADATA_KEY = '_mcpPulse';
+
+const DEFAULT_SERVERS_PATH = ['mcpServers'];
 
 export function getDefaultCliEntryPath(): string {
   const thisDir = path.dirname(fileURLToPath(import.meta.url));
@@ -41,26 +67,70 @@ export function getDefaultCliEntryPath(): string {
   return jsCandidate;
 }
 
+function getServersPath(def: ClientDefinition): string[] {
+  return def.serversPath && def.serversPath.length > 0 ? def.serversPath : DEFAULT_SERVERS_PATH;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Reads the `mcpServers`-like map of a definition without creating any nodes. */
+function readServers(
+  root: Record<string, unknown>,
+  def: ClientDefinition
+): Record<string, McpServerConfig> {
+  const parts = getServersPath(def);
+  let node: Record<string, unknown> = root;
+  for (const part of parts.slice(0, -1)) {
+    const next = node[part];
+    if (!isPlainObject(next)) return {};
+    node = next;
+  }
+  const leaf = parts[parts.length - 1];
+  const value = node[leaf];
+  return isPlainObject(value) ? { ...(value as Record<string, McpServerConfig>) } : {};
+}
+
+/** Writes the `mcpServers`-like map, creating intermediate nodes when needed. */
+function writeServers(
+  root: Record<string, unknown>,
+  def: ClientDefinition,
+  servers: Record<string, McpServerConfig>
+): void {
+  const parts = getServersPath(def);
+  let node: Record<string, unknown> = root;
+  for (const part of parts.slice(0, -1)) {
+    if (!isPlainObject(node[part])) {
+      node[part] = {};
+    }
+    node = node[part] as Record<string, unknown>;
+  }
+  node[parts[parts.length - 1]] = servers;
+}
+
+
 export function getClientDefinitions(): ClientDefinition[] {
   const overrideRaw = process.env.MCP_PULSE_CLIENTS_JSON?.trim();
-  const labels: Record<ClientId, { label: string; supportsDisabledFlag: boolean }> = {
+  const labels: Record<string, { label: string; supportsDisabledFlag: boolean }> = {
     'claude-desktop': { label: 'Claude Desktop', supportsDisabledFlag: false },
     cursor: { label: 'Cursor', supportsDisabledFlag: true },
     antigravity: { label: 'Antigravity', supportsDisabledFlag: true },
     'claude-code': { label: 'Claude Code', supportsDisabledFlag: false },
     windsurf: { label: 'Windsurf', supportsDisabledFlag: true },
     cline: { label: 'Cline (VS Code)', supportsDisabledFlag: true },
+    'claude-code-project': { label: 'Claude Code (project)', supportsDisabledFlag: false },
+    'cursor-project': { label: 'Cursor (project)', supportsDisabledFlag: true },
   };
 
   if (overrideRaw) {
-    const parsed = JSON.parse(overrideRaw) as Partial<Record<ClientId, string>>;
+    const parsed = JSON.parse(overrideRaw) as Record<string, string>;
     const defs: ClientDefinition[] = [];
     for (const [id, configPath] of Object.entries(parsed)) {
       if (!configPath) continue;
-      const clientId = id as ClientId;
-      const meta = labels[clientId] ?? { label: id, supportsDisabledFlag: true };
+      const meta = labels[id] ?? { label: id, supportsDisabledFlag: true };
       defs.push({
-        id: clientId,
+        id,
         label: meta.label,
         configPath,
         supportsDisabledFlag: meta.supportsDisabledFlag,
@@ -113,7 +183,7 @@ export function getClientDefinitions(): ClientDefinition[] {
             'cline_mcp_settings.json'
           );
 
-  return [
+  const defs: ClientDefinition[] = [
     {
       id: 'claude-desktop',
       label: labels['claude-desktop'].label,
@@ -151,9 +221,51 @@ export function getClientDefinitions(): ClientDefinition[] {
       supportsDisabledFlag: true,
     },
   ];
+
+  // Project-scoped configs for the directory mcp-pulse runs in
+  defs.push(
+    {
+      id: 'claude-code-project',
+      label: labels['claude-code-project'].label,
+      configPath: path.join(process.cwd(), '.mcp.json'),
+      supportsDisabledFlag: false,
+    },
+    {
+      id: 'cursor-project',
+      label: labels['cursor-project'].label,
+      configPath: path.join(process.cwd(), '.cursor', 'mcp.json'),
+      supportsDisabledFlag: true,
+    }
+  );
+
+  // Project-scoped servers recorded inside ~/.claude.json under `projects`
+  try {
+    const claudeJsonPath = path.join(home, '.claude.json');
+    if (fs.existsSync(claudeJsonPath)) {
+      const claudeRoot = readJsonFile(claudeJsonPath);
+      const projects = isPlainObject(claudeRoot.projects) ? claudeRoot.projects : {};
+      for (const [projectDir, projectValue] of Object.entries(projects)) {
+        if (!isPlainObject(projectValue)) continue;
+        const projectServers = projectValue.mcpServers;
+        if (!isPlainObject(projectServers)) continue;
+        if (Object.keys(projectServers).length === 0) continue;
+        defs.push({
+          id: `claude-code@${projectDir}`,
+          label: `Claude Code (${projectDir})`,
+          configPath: claudeJsonPath,
+          supportsDisabledFlag: false,
+          serversPath: ['projects', projectDir, 'mcpServers'],
+        });
+      }
+    }
+  } catch {
+    // A malformed ~/.claude.json must not stop discovery of everything else
+  }
+
+  return defs;
 }
 
-function getClientDefById(clientId: ClientId): ClientDefinition {
+export function getClientDefById(clientId: ClientId): ClientDefinition {
   const found = getClientDefinitions().find((d) => d.id === clientId);
   if (!found) {
     throw new Error(`Unknown or unconfigured client: ${clientId}`);
@@ -170,7 +282,52 @@ function readJsonFile(filePath: string): Record<string, unknown> {
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
+
 let backupSeq = 0;
+
+/** How many timestamped config backups are kept; older ones are pruned. */
+const MAX_BACKUPS = 50;
+
+const BACKUP_NAME_PATTERN = /^(.+)-(\d{4}-\d{2}-\d{2}T[\d-]+)-\d+-\d+\.json$/;
+
+export function listBackups(): BackupEntry[] {
+  const dir = getBackupsDir();
+  if (!fs.existsSync(dir)) return [];
+  const entries: BackupEntry[] = [];
+  for (const file of fs.readdirSync(dir)) {
+    if (!file.endsWith('.json')) continue;
+    const fullPath = path.join(dir, file);
+    try {
+      const stat = fs.statSync(fullPath);
+      entries.push({
+        file,
+        path: fullPath,
+        clientId: BACKUP_NAME_PATTERN.exec(file)?.[1] ?? 'unknown',
+        createdAt: stat.mtimeMs,
+        sizeBytes: stat.size,
+      });
+    } catch {
+      // Skip unreadable backups
+    }
+  }
+  return entries.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+function pruneBackups(): void {
+  try {
+    const dir = getBackupsDir();
+    const entries = fs
+      .readdirSync(dir)
+      .filter((name) => name.endsWith('.json'))
+      .sort();
+    const excess = entries.length - MAX_BACKUPS;
+    for (const stale of entries.slice(0, Math.max(0, excess))) {
+      fs.rmSync(path.join(dir, stale), { force: true });
+    }
+  } catch {
+    // Backup pruning is best effort and must never block a config write
+  }
+}
 
 export function writeConfigSafely(
   filePath: string,
@@ -185,6 +342,7 @@ export function writeConfigSafely(
       `${clientId}-${stamp}-${process.pid}-${++backupSeq}.json`
     );
     fs.copyFileSync(filePath, backupPath);
+    pruneBackups();
   }
 
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -195,6 +353,42 @@ export function writeConfigSafely(
   fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
   fs.renameSync(tmpPath, filePath);
   return backupPath;
+}
+
+/** Restores a timestamped backup over its client config (the current file is backed up first). */
+export function restoreBackup(fileNameOrPath: string): RestoreResult {
+  const baseName = path.basename(fileNameOrPath);
+  const backup = listBackups().find((b) => b.file === baseName || b.path === fileNameOrPath);
+  if (!backup) {
+    throw new Error(`Backup not found: ${fileNameOrPath}. Run "mcp-pulse backups list".`);
+  }
+
+  const def = getClientDefinitions().find((d) => d.id === backup.clientId);
+  if (!def) {
+    throw new Error(
+      `No configured client matches backup "${backup.file}" (client "${backup.clientId}").`
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(backup.path, 'utf8'));
+  } catch (err) {
+    throw new Error(
+      `Backup "${backup.file}" is not valid JSON: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Backup "${backup.file}" does not contain a JSON object`);
+  }
+
+  const safetyBackup = writeConfigSafely(def.configPath, parsed, def.id);
+  return {
+    backupPath: backup.path,
+    configPath: def.configPath,
+    safetyBackup,
+    serverCount: Object.keys(readServers(parsed, def)).length,
+  };
 }
 
 function readVault(): DisabledVault {
@@ -220,6 +414,22 @@ export function isWrappedConfig(cfg: McpServerConfig): boolean {
   return cfg.args.includes('proxy') && cfg.args.includes('--server-id');
 }
 
+function stripMetadata(cfg: McpServerConfig): McpServerConfig {
+  const clean: McpServerConfig = { ...cfg };
+  delete clean.disabled;
+  delete clean[EMBEDDED_METADATA_KEY];
+  return clean;
+}
+
+/** Returns the original config embedded in a wrapped entry, if any. */
+export function getEmbeddedOriginal(cfg: McpServerConfig): McpServerConfig | null {
+  const meta = cfg[EMBEDDED_METADATA_KEY];
+  if (!isPlainObject(meta)) return null;
+  const original = meta.original;
+  if (!isPlainObject(original)) return null;
+  return stripMetadata(original as McpServerConfig);
+}
+
 function detectTransport(cfg: McpServerConfig): TransportKind {
   if (typeof cfg.command === 'string' && cfg.command.trim().length > 0) {
     return 'stdio';
@@ -232,6 +442,27 @@ function extractUrl(cfg: McpServerConfig): string | null {
   if (typeof cfg.serverUrl === 'string' && cfg.serverUrl) return cfg.serverUrl;
   return null;
 }
+
+function configFields(cfg: McpServerConfig): {
+  transport: TransportKind;
+  command: string | null;
+  args: string[];
+  env: Record<string, string>;
+  url: string | null;
+  rawConfig: McpServerConfig;
+} {
+  return {
+    transport: detectTransport(cfg),
+    command: typeof cfg.command === 'string' ? cfg.command : null,
+    args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
+    env: isPlainObject(cfg.env)
+      ? Object.fromEntries(Object.entries(cfg.env).map(([k, v]) => [k, String(v)]))
+      : {},
+    url: extractUrl(cfg),
+    rawConfig: stripMetadata(cfg),
+  };
+}
+
 
 export function scanAllClients(db: PulseDb): ScanSummary {
   const defs = getClientDefinitions();
@@ -250,19 +481,20 @@ export function scanAllClients(db: PulseDb): ScanSummary {
       continue;
     }
 
-    scannedClientIds.add(def.id);
-    const mcpServers =
-      root.mcpServers && typeof root.mcpServers === 'object' && !Array.isArray(root.mcpServers)
-        ? (root.mcpServers as Record<string, McpServerConfig>)
-        : {};
-
+    const mcpServers = readServers(root, def);
     const names = Object.keys(mcpServers);
-    clientsFound.push({
-      id: def.id,
-      label: def.label,
-      configPath: def.configPath,
-      serverCount: names.length,
-    });
+
+    // Mark the client as scanned even when its server map is empty, so servers
+    // removed by hand from the file are pruned instead of lingering in the DB.
+    scannedClientIds.add(def.id);
+    if (names.length > 0) {
+      clientsFound.push({
+        id: def.id,
+        label: def.label,
+        configPath: def.configPath,
+        serverCount: names.length,
+      });
+    }
 
     for (const serverName of names) {
       const entry = mcpServers[serverName] ?? {};
@@ -272,44 +504,27 @@ export function scanAllClients(db: PulseDb): ScanSummary {
       const existing = db.getServer(id);
       const enabled = entry.disabled !== true;
 
-      if (wrapped && existing) {
+      if (wrapped) {
+        // Prefer the original embedded in the config: it survives a deleted database.
+        const source = getEmbeddedOriginal(entry) ?? existing?.rawConfig ?? {};
         db.upsertServer({
           id,
           clientId: def.id,
           serverName,
           configPath: def.configPath,
-          transport: existing.transport,
-          command: existing.command,
-          args: existing.args,
-          env: existing.env,
-          url: existing.url,
-          rawConfig: existing.rawConfig,
+          ...configFields(source),
           enabled,
           wrapped: true,
         });
       } else {
-        const transport = detectTransport(entry);
-        const cleanRaw: McpServerConfig = { ...entry };
-        delete cleanRaw.disabled;
-
         db.upsertServer({
           id,
           clientId: def.id,
           serverName,
           configPath: def.configPath,
-          transport,
-          command: typeof entry.command === 'string' ? entry.command : null,
-          args: Array.isArray(entry.args) ? entry.args.map(String) : [],
-          env:
-            entry.env && typeof entry.env === 'object' && !Array.isArray(entry.env)
-              ? Object.fromEntries(
-                  Object.entries(entry.env).map(([k, v]) => [k, String(v)])
-                )
-              : {},
-          url: extractUrl(entry),
-          rawConfig: cleanRaw,
+          ...configFields(entry),
           enabled,
-          wrapped,
+          wrapped: false,
         });
       }
     }
@@ -320,21 +535,12 @@ export function scanAllClients(db: PulseDb): ScanSummary {
     activeIds.add(id);
     const existing = db.getServer(id);
     if (!existing) {
-      const cfg = vaultEntry.rawConfig;
       db.upsertServer({
         id,
         clientId: vaultEntry.clientId,
         serverName: vaultEntry.serverName,
         configPath: vaultEntry.configPath,
-        transport: detectTransport(cfg),
-        command: typeof cfg.command === 'string' ? cfg.command : null,
-        args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
-        env:
-          cfg.env && typeof cfg.env === 'object'
-            ? Object.fromEntries(Object.entries(cfg.env).map(([k, v]) => [k, String(v)]))
-            : {},
-        url: extractUrl(cfg),
-        rawConfig: cfg,
+        ...configFields(vaultEntry.rawConfig),
         enabled: false,
         wrapped: false,
       });
@@ -348,6 +554,9 @@ export function scanAllClients(db: PulseDb): ScanSummary {
     }
   }
 
+  // Keep the local database bounded (expired history + rows of removed servers)
+  db.pruneOldData();
+
   return {
     clientsFound,
     servers: db.listServers(),
@@ -357,7 +566,8 @@ export function scanAllClients(db: PulseDb): ScanSummary {
 function buildWrappedEntry(
   serverId: string,
   cliEntryPath: string,
-  disabled: boolean
+  disabled: boolean,
+  original?: McpServerConfig
 ): McpServerConfig {
   const entry: McpServerConfig = {
     command: process.execPath,
@@ -365,6 +575,9 @@ function buildWrappedEntry(
   };
   if (process.env.MCP_PULSE_HOME?.trim()) {
     entry.env = { MCP_PULSE_HOME: process.env.MCP_PULSE_HOME.trim() };
+  }
+  if (original) {
+    entry[EMBEDDED_METADATA_KEY] = { original: stripMetadata(original) };
   }
   if (disabled) {
     entry.disabled = true;
@@ -381,18 +594,16 @@ export function wrapServer(
   if (!server) {
     throw new Error(`Server not found: ${serverId}`);
   }
-  if (server.transport !== 'stdio' || !server.command) {
-    return { wrapped: false, reason: 'Only stdio servers can be wrapped' };
+  if (server.transport === 'stdio' && !server.command) {
+    return { wrapped: false, reason: 'stdio server has no command configured' };
+  }
+  if (server.transport === 'remote' && !server.url) {
+    return { wrapped: false, reason: 'Remote server has no url to proxy' };
   }
 
+  const def = getClientDefById(server.clientId);
   const root = readJsonFile(server.configPath);
-  const mcpServers =
-    root.mcpServers && typeof root.mcpServers === 'object' && !Array.isArray(root.mcpServers)
-      ? ({ ...(root.mcpServers as Record<string, McpServerConfig>) } as Record<
-          string,
-          McpServerConfig
-        >)
-      : {};
+  const mcpServers = readServers(root, def);
 
   const currentEntry = mcpServers[server.serverName];
   if (currentEntry) {
@@ -401,24 +612,13 @@ export function wrapServer(
       return { wrapped: true, reason: 'Already wrapped' };
     }
     // Refresh clean raw config before wrapping
-    const cleanRaw = { ...currentEntry };
-    delete cleanRaw.disabled;
+    const cleanRaw = stripMetadata(currentEntry);
     db.upsertServer({
       id: server.id,
       clientId: server.clientId,
       serverName: server.serverName,
       configPath: server.configPath,
-      transport: 'stdio',
-      command: typeof currentEntry.command === 'string' ? currentEntry.command : server.command,
-      args: Array.isArray(currentEntry.args) ? currentEntry.args.map(String) : server.args,
-      env:
-        currentEntry.env && typeof currentEntry.env === 'object'
-          ? Object.fromEntries(
-              Object.entries(currentEntry.env).map(([k, v]) => [k, String(v)])
-            )
-          : server.env,
-      url: null,
-      rawConfig: cleanRaw,
+      ...configFields(cleanRaw),
       enabled: currentEntry.disabled !== true,
       wrapped: true,
     });
@@ -426,9 +626,10 @@ export function wrapServer(
     mcpServers[server.serverName] = buildWrappedEntry(
       server.id,
       cliEntryPath,
-      currentEntry.disabled === true
+      currentEntry.disabled === true,
+      cleanRaw
     );
-    root.mcpServers = mcpServers;
+    writeServers(root, def, mcpServers);
     writeConfigSafely(server.configPath, root, server.clientId);
     return { wrapped: true };
   }
@@ -444,25 +645,21 @@ export function unwrapServer(db: PulseDb, serverId: string): { unwrapped: boolea
     throw new Error(`Server not found: ${serverId}`);
   }
 
+  const def = getClientDefById(server.clientId);
   const root = readJsonFile(server.configPath);
-  const mcpServers =
-    root.mcpServers && typeof root.mcpServers === 'object' && !Array.isArray(root.mcpServers)
-      ? ({ ...(root.mcpServers as Record<string, McpServerConfig>) } as Record<
-          string,
-          McpServerConfig
-        >)
-      : {};
+  const mcpServers = readServers(root, def);
 
   const currentEntry = mcpServers[server.serverName];
   if (currentEntry) {
-    const restored: McpServerConfig = { ...server.rawConfig };
+    const original = getEmbeddedOriginal(currentEntry) ?? server.rawConfig;
+    const restored: McpServerConfig = { ...original };
     if (currentEntry.disabled === true || !server.enabled) {
       restored.disabled = true;
     } else {
       delete restored.disabled;
     }
     mcpServers[server.serverName] = restored;
-    root.mcpServers = mcpServers;
+    writeServers(root, def, mcpServers);
     writeConfigSafely(server.configPath, root, server.clientId);
   }
 
@@ -482,13 +679,7 @@ export function disableServer(
 
   const def = getClientDefById(server.clientId);
   const root = readJsonFile(server.configPath);
-  const mcpServers =
-    root.mcpServers && typeof root.mcpServers === 'object' && !Array.isArray(root.mcpServers)
-      ? ({ ...(root.mcpServers as Record<string, McpServerConfig>) } as Record<
-          string,
-          McpServerConfig
-        >)
-      : {};
+  const mcpServers = readServers(root, def);
 
   const vault = readVault();
 
@@ -500,12 +691,17 @@ export function disableServer(
     const existingEntry = mcpServers[server.serverName];
     if (existingEntry) {
       mcpServers[server.serverName] = { ...existingEntry, disabled: true };
-    } else if (server.wrapped && server.transport === 'stdio') {
-      mcpServers[server.serverName] = buildWrappedEntry(server.id, cliEntryPath, true);
+    } else if (server.wrapped) {
+      mcpServers[server.serverName] = buildWrappedEntry(
+        server.id,
+        cliEntryPath,
+        true,
+        server.rawConfig
+      );
     } else {
       mcpServers[server.serverName] = { ...server.rawConfig, disabled: true };
     }
-    root.mcpServers = mcpServers;
+    writeServers(root, def, mcpServers);
     writeConfigSafely(server.configPath, root, server.clientId);
   } else {
     vault[server.id] = {
@@ -514,11 +710,12 @@ export function disableServer(
       configPath: server.configPath,
       rawConfig: { ...server.rawConfig },
       disabledAt: Date.now(),
+      serversPath: getServersPath(def),
     };
     writeVault(vault);
     if (server.serverName in mcpServers) {
       delete mcpServers[server.serverName];
-      root.mcpServers = mcpServers;
+      writeServers(root, def, mcpServers);
       writeConfigSafely(server.configPath, root, server.clientId);
     }
   }
@@ -536,16 +733,11 @@ export function enableServer(
     throw new Error(`Server not found: ${serverId}`);
   }
 
+  const def = getClientDefById(server.clientId);
   const vault = readVault();
   const vaultEntry = vault[server.id];
   const root = readJsonFile(server.configPath);
-  const mcpServers =
-    root.mcpServers && typeof root.mcpServers === 'object' && !Array.isArray(root.mcpServers)
-      ? ({ ...(root.mcpServers as Record<string, McpServerConfig>) } as Record<
-          string,
-          McpServerConfig
-        >)
-      : {};
+  const mcpServers = readServers(root, def);
 
   const currentEntry = mcpServers[server.serverName];
   if (currentEntry) {
@@ -554,16 +746,14 @@ export function enableServer(
     mcpServers[server.serverName] = updated;
   } else {
     const baseConfig = vaultEntry?.rawConfig ?? server.rawConfig;
-    if (server.wrapped && server.transport === 'stdio') {
-      mcpServers[server.serverName] = buildWrappedEntry(server.id, cliEntryPath, false);
+    if (server.wrapped) {
+      mcpServers[server.serverName] = buildWrappedEntry(server.id, cliEntryPath, false, baseConfig);
     } else {
-      const clean = { ...baseConfig };
-      delete clean.disabled;
-      mcpServers[server.serverName] = clean;
+      mcpServers[server.serverName] = stripMetadata(baseConfig);
     }
   }
 
-  root.mcpServers = mcpServers;
+  writeServers(root, def, mcpServers);
   writeConfigSafely(server.configPath, root, server.clientId);
 
   if (vaultEntry) {

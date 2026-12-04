@@ -22,7 +22,47 @@ export const DEFAULT_SETTINGS: PolicySettings = {
   ramBudgetMb: 1024,
   maxActiveServers: 8,
   lazySpawn: true,
+  charsPerToken: 4,
 };
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Usage history older than this is pruned so the local database stays bounded. */
+export const USAGE_RETENTION_DAYS = 90;
+
+/** Raw RAM samples are a short-lived diagnostic series, not long-term history. */
+export const RAM_SAMPLE_RETENTION_DAYS = 7;
+
+const MAX_RAM_SAMPLES_PER_SERVER = 500;
+
+/**
+ * Single source of truth for the `servers` table shape (used by the initial
+ * migration and by the idle-timeout column rebuild).
+ */
+function serversTableDdl(tableName: string, ifNotExists: boolean): string {
+  return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}${tableName} (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    server_name TEXT NOT NULL,
+    config_path TEXT NOT NULL,
+    transport TEXT NOT NULL,
+    command TEXT,
+    args_json TEXT,
+    env_json TEXT,
+    url TEXT,
+    raw_config_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    wrapped INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    idle_timeout_sec INTEGER,
+    last_seen_ram_mb REAL,
+    estimated_tokens INTEGER,
+    cached_init_json TEXT,
+    cached_tools_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );`;
+}
 
 interface RawServerRow {
   id: string;
@@ -38,7 +78,7 @@ interface RawServerRow {
   enabled: number;
   wrapped: number;
   pinned: number;
-  idle_timeout_sec: number;
+  idle_timeout_sec: number | null;
   last_seen_ram_mb: number | null;
   estimated_tokens: number | null;
   cached_init_json: string | null;
@@ -100,30 +140,9 @@ export class PulseDb {
   }
 
   private migrate(): void {
+    this.db.exec(serversTableDdl('servers', true));
+    this.migrateIdleTimeoutColumn();
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS servers (
-        id TEXT PRIMARY KEY,
-        client_id TEXT NOT NULL,
-        server_name TEXT NOT NULL,
-        config_path TEXT NOT NULL,
-        transport TEXT NOT NULL,
-        command TEXT,
-        args_json TEXT,
-        env_json TEXT,
-        url TEXT,
-        raw_config_json TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        wrapped INTEGER NOT NULL DEFAULT 0,
-        pinned INTEGER NOT NULL DEFAULT 0,
-        idle_timeout_sec INTEGER NOT NULL DEFAULT 600,
-        last_seen_ram_mb REAL,
-        estimated_tokens INTEGER,
-        cached_init_json TEXT,
-        cached_tools_json TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
       CREATE TABLE IF NOT EXISTS usage_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         server_id TEXT NOT NULL,
@@ -138,6 +157,9 @@ export class PulseDb {
 
       CREATE INDEX IF NOT EXISTS idx_usage_server_time
         ON usage_events(server_id, created_at);
+
+      CREATE INDEX IF NOT EXISTS idx_usage_created
+        ON usage_events(created_at);
 
       CREATE TABLE IF NOT EXISTS ram_samples (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,6 +191,49 @@ export class PulseDb {
         value_json TEXT NOT NULL
       );
     `);
+  }
+
+  /**
+   * Older databases stored a per-server idle timeout for every row
+   * (NOT NULL DEFAULT 600), which made `settings.idleSleepSec` unreachable.
+   * Rebuild the column as nullable so "no per-server override" is representable.
+   */
+  private migrateIdleTimeoutColumn(): void {
+    const columns = this.db.prepare("PRAGMA table_info('servers')").all() as unknown as Array<{
+      name: string;
+      notnull: number;
+      dflt_value: string | null;
+    }>;
+    const column = columns.find((c) => c.name === 'idle_timeout_sec');
+    if (!column || column.notnull === 0) return;
+
+    const legacyDefault = String(DEFAULT_SETTINGS.idleSleepSec);
+    this.db.exec('BEGIN');
+    try {
+      this.db.exec('DROP TABLE IF EXISTS servers_migrating;');
+      this.db.exec(serversTableDdl('servers_migrating', false));
+      this.db.exec(`
+        INSERT INTO servers_migrating (
+          id, client_id, server_name, config_path, transport, command,
+          args_json, env_json, url, raw_config_json, enabled, wrapped, pinned,
+          idle_timeout_sec, last_seen_ram_mb, estimated_tokens,
+          cached_init_json, cached_tools_json, created_at, updated_at
+        )
+        SELECT
+          id, client_id, server_name, config_path, transport, command,
+          args_json, env_json, url, raw_config_json, enabled, wrapped, pinned,
+          CASE WHEN idle_timeout_sec = ${legacyDefault} THEN NULL ELSE idle_timeout_sec END,
+          last_seen_ram_mb, estimated_tokens, cached_init_json, cached_tools_json,
+          created_at, updated_at
+        FROM servers;
+      `);
+      this.db.exec('DROP TABLE servers;');
+      this.db.exec('ALTER TABLE servers_migrating RENAME TO servers;');
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   private seedDefaultSettings(): void {
@@ -218,7 +283,7 @@ export class PulseDb {
     rawConfig: McpServerConfig;
     enabled: boolean;
     wrapped: boolean;
-    idleTimeoutSec?: number;
+    idleTimeoutSec?: number | null;
   }): ServerRecord {
     const now = Date.now();
     const existing = this.getServer(input.id);
@@ -253,7 +318,7 @@ export class PulseDb {
           JSON.stringify(input.rawConfig),
           input.enabled ? 1 : 0,
           input.wrapped ? 1 : 0,
-          input.idleTimeoutSec ?? existing.idleTimeoutSec,
+          input.idleTimeoutSec !== undefined ? input.idleTimeoutSec : existing.idleTimeoutSec,
           now,
           input.id
         );
@@ -280,7 +345,7 @@ export class PulseDb {
           JSON.stringify(input.rawConfig),
           input.enabled ? 1 : 0,
           input.wrapped ? 1 : 0,
-          input.idleTimeoutSec ?? DEFAULT_SETTINGS.idleSleepSec,
+          input.idleTimeoutSec ?? null,
           now,
           now
         );
@@ -297,6 +362,7 @@ export class PulseDb {
 
   deleteServer(id: string): void {
     this.db.prepare('DELETE FROM active_processes WHERE server_id = ?').run(id);
+    this.db.prepare('DELETE FROM ram_samples WHERE server_id = ?').run(id);
     this.db.prepare('DELETE FROM servers WHERE id = ?').run(id);
   }
 
@@ -319,7 +385,7 @@ export class PulseDb {
       enabled: boolean;
       wrapped: boolean;
       pinned: boolean;
-      idleTimeoutSec: number;
+      idleTimeoutSec: number | null;
       lastSeenRamMb: number | null;
       estimatedTokens: number | null;
     }>
@@ -453,6 +519,52 @@ export class PulseDb {
     }));
   }
 
+  /**
+   * Per-server call aggregates computed in SQL, so ranking never has to load the
+   * full usage history into memory.
+   */
+  getCallStats(
+    since7d: number,
+    since30d: number
+  ): Map<
+    string,
+    { calls7d: number; calls30d: number; totalCalls: number; lastUsedAt: number | null }
+  > {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           server_id,
+           COUNT(*) AS total_calls,
+           SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS calls_7d,
+           SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS calls_30d,
+           MAX(created_at) AS last_used_at
+         FROM usage_events
+         WHERE method IN ('tools/call', 'resources/read', 'prompts/get')
+         GROUP BY server_id`
+      )
+      .all(since7d, since30d) as unknown as Array<{
+      server_id: string;
+      total_calls: number;
+      calls_7d: number | null;
+      calls_30d: number | null;
+      last_used_at: number | null;
+    }>;
+
+    const stats = new Map<
+      string,
+      { calls7d: number; calls30d: number; totalCalls: number; lastUsedAt: number | null }
+    >();
+    for (const row of rows) {
+      stats.set(row.server_id, {
+        calls7d: Number(row.calls_7d ?? 0),
+        calls30d: Number(row.calls_30d ?? 0),
+        totalCalls: Number(row.total_calls),
+        lastUsedAt: row.last_used_at,
+      });
+    }
+    return stats;
+  }
+
   getToolBreakdown(serverId: string): ToolUsageStat[] {
     const rows = this.db
       .prepare(
@@ -484,6 +596,79 @@ export class PulseDb {
     }));
   }
 
+  /** Tool breakdown for every server in one query (avoids N+1 lookups while ranking). */
+  getToolBreakdownForAll(limitPerServer = 5): Map<string, ToolUsageStat[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           server_id,
+           COALESCE(tool_name, method) AS tool_name,
+           COUNT(*) AS call_count,
+           SUM(success) AS success_count,
+           AVG(duration_ms) AS avg_duration_ms,
+           MAX(created_at) AS last_used_at
+         FROM usage_events
+         WHERE method IN ('tools/call', 'resources/read', 'prompts/get')
+         GROUP BY server_id, COALESCE(tool_name, method)
+         ORDER BY server_id ASC, call_count DESC, last_used_at DESC`
+      )
+      .all() as unknown as Array<{
+      server_id: string;
+      tool_name: string;
+      call_count: number;
+      success_count: number;
+      avg_duration_ms: number | null;
+      last_used_at: number;
+    }>;
+
+    const breakdown = new Map<string, ToolUsageStat[]>();
+    for (const row of rows) {
+      const list = breakdown.get(row.server_id) ?? [];
+      if (list.length >= limitPerServer) continue;
+      list.push({
+        toolName: row.tool_name,
+        callCount: Number(row.call_count),
+        successCount: Number(row.success_count),
+        avgDurationMs: row.avg_duration_ms !== null ? Math.round(row.avg_duration_ms) : null,
+        lastUsedAt: Number(row.last_used_at),
+      });
+      breakdown.set(row.server_id, list);
+    }
+    return breakdown;
+  }
+
+  /** Drops expired history and rows belonging to servers that no longer exist. */
+  pruneOldData(
+    options: { usageRetentionDays?: number; ramRetentionDays?: number } = {}
+  ): { removedUsageEvents: number; removedRamSamples: number; removedOrphanEvents: number } {
+    const now = Date.now();
+    const usageDays = options.usageRetentionDays ?? USAGE_RETENTION_DAYS;
+    const ramDays = options.ramRetentionDays ?? RAM_SAMPLE_RETENTION_DAYS;
+
+    const usage = this.db
+      .prepare('DELETE FROM usage_events WHERE created_at < ?')
+      .run(now - usageDays * DAY_MS);
+    const ram = this.db
+      .prepare('DELETE FROM ram_samples WHERE sampled_at < ?')
+      .run(now - ramDays * DAY_MS);
+
+    // Only drop "orphan" history when servers are actually tracked, so an empty
+    // server table (no client configs found) never wipes recorded history.
+    const serverCount = Number(
+      (this.db.prepare('SELECT COUNT(*) AS count FROM servers').get() as { count: number }).count
+    );
+    const orphans =
+      serverCount > 0
+        ? this.db.prepare('DELETE FROM usage_events WHERE server_id NOT IN (SELECT id FROM servers)').run()
+        : { changes: 0 };
+
+    return {
+      removedUsageEvents: Number(usage.changes),
+      removedRamSamples: Number(ram.changes),
+      removedOrphanEvents: Number(orphans.changes),
+    };
+  }
+
   recordRamSample(serverId: string, pid: number | null, rssMb: number, processCount = 1): void {
     const now = Date.now();
     this.db
@@ -492,6 +677,20 @@ export class PulseDb {
          VALUES (?, ?, ?, ?, ?)`
       )
       .run(serverId, pid, rssMb, processCount, now);
+
+    // Keep only the newest samples per server so this table cannot grow without bound.
+    this.db
+      .prepare(
+        `DELETE FROM ram_samples
+         WHERE server_id = ?
+           AND id NOT IN (
+             SELECT id FROM ram_samples
+             WHERE server_id = ?
+             ORDER BY sampled_at DESC, id DESC
+             LIMIT ?
+           )`
+      )
+      .run(serverId, serverId, MAX_RAM_SAMPLES_PER_SERVER);
 
     this.setServerFlags(serverId, { lastSeenRamMb: rssMb });
   }

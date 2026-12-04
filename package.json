@@ -1,21 +1,25 @@
 {
   "name": "mcp-pulse",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server manager: tracks usage via transparent stdio proxy, ranks servers by frecency & RAM/token cost, lazy-spawns/auto-sleeps processes, and disables idle servers to save RAM.",
   "type": "module",
   "license": "MIT",
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.13.0"
   },
   "bin": {
     "mcp-pulse": "./dist/cli.js"
   },
   "files": [
     "dist",
+    "scripts",
     "README.md",
     "LICENSE",
     "skill"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "keywords": [
     "mcp",
     "model-context-protocol",
@@ -36,7 +40,11 @@
   },
   "scripts": {
     "build": "tsc && node -e \"const fs=require('fs');fs.mkdirSync('dist/ui',{recursive:true});fs.copyFileSync('src/ui/index.html','dist/ui/index.html');\"",
+    "typecheck": "tsc --noEmit",
+    "lint": "node scripts/lint.mjs && tsc --noEmit",
+    "pretest": "npm run build",
     "test": "node --test --import tsx tests/*.test.ts",
+    "prepublishOnly": "npm run build && npm test",
     "start": "node dist/cli.js"
   },
   "dependencies": {

@@ -1,9 +1,9 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
 import { PulseDb } from './db.js';
 import { getDbPath, getServerLogPath } from './paths.js';
-import { getProcessTreeUsage, killProcessTree } from './process-monitor.js';
+import { getProcessTreeUsage } from './process-monitor.js';
+import { StdioTransport } from './stdio-transport.js';
+import { estimateSchemaTokens } from './tokens.js';
 
 export interface RunProxyOptions {
   serverId: string;
@@ -32,6 +32,9 @@ interface PendingClientRequest {
 
 const TRACKED_USAGE_METHODS = new Set(['tools/call', 'resources/read', 'prompts/get']);
 
+/** Internal request ids are never forwarded to the client. */
+const INTERNAL_REQUEST_PREFIX = '__pulse_init_';
+
 function safeParseJson<T>(raw: string | null): T | null {
   if (!raw) return null;
   try {
@@ -48,7 +51,9 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
 
   if (!server) {
     db.close();
-    throw new Error(`Server not found in mcp-pulse database: ${options.serverId}`);
+    throw new Error(
+      `Server not found in mcp-pulse database: ${options.serverId}. Run "mcp-pulse scan" to rebuild it (wrapped configs keep their original command).`
+    );
   }
   if (!server.command) {
     db.close();
@@ -58,6 +63,7 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
   const settings = db.getSettings();
   const lazy = options.lazy ?? settings.lazySpawn;
   const idleTimeoutSec = options.idleTimeoutSec ?? server.idleTimeoutSec ?? settings.idleSleepSec;
+  const charsPerToken = settings.charsPerToken;
   const logPath = getServerLogPath(server.id);
 
   const log = (level: string, message: string): void => {
@@ -72,11 +78,10 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
     }
   };
 
-  let child: ChildProcessWithoutNullStreams | null = null;
+  let transport: StdioTransport | null = null;
   let childReady = false;
   let childReadyPromise: Promise<void> | null = null;
   let sleepPromise: Promise<void> | null = null;
-  let intentionalSleep = false;
   let shuttingDown = false;
   let dbClosed = false;
   let internalSeq = 0;
@@ -113,19 +118,20 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
   };
 
   const writeToChild = (msg: JsonRpcMessage): void => {
-    if (!child || !child.stdin.writable) {
+    if (!transport) {
       throw new Error('MCP child process stdin is not writable');
     }
-    child.stdin.write(JSON.stringify(msg) + '\n');
+    transport.write(msg);
   };
 
   const sampleRamNow = async (): Promise<void> => {
-    const current = child;
-    if (shuttingDown || dbClosed || !current || !current.pid || !childReady) return;
+    const current = transport;
+    if (shuttingDown || dbClosed || !current || !childReady) return;
     const pid = current.pid;
+    if (!pid) return;
     try {
       const info = await getProcessTreeUsage(pid);
-      if (shuttingDown || dbClosed || child !== current || !childReady) return;
+      if (shuttingDown || dbClosed || transport !== current || !childReady) return;
       if (info.processCount > 0) {
         safeDbWrite(() => {
           db.recordRamSample(server.id, pid, info.totalRssMb, info.processCount);
@@ -169,28 +175,22 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
     }
   };
 
+
   const sleepChild = async (reason: string): Promise<void> => {
     if (sleepPromise) {
       await sleepPromise;
       return;
     }
-    if (!child) return;
+    const target = transport;
+    if (!target) return;
 
     sleepPromise = (async () => {
-      const target = child;
-      if (!target) return;
-      const pid = target.pid;
-      intentionalSleep = true;
       childReady = false;
       childReadyPromise = null;
-      child = null;
+      transport = null;
 
-      log('INFO', `Sleeping child process (${reason}), pid=${pid ?? 'unknown'}`);
-      if (pid) {
-        await killProcessTree(pid);
-      } else {
-        target.kill();
-      }
+      log('INFO', `Sleeping child process (${reason}), pid=${target.pid ?? 'unknown'}`);
+      await target.stop();
 
       if (!shuttingDown && !dbClosed) {
         safeDbWrite(() => {
@@ -220,6 +220,13 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
       return;
     }
 
+    // A response to an internal handshake request that is no longer awaited (for
+    // example after a failed spawn) belongs to the proxy, not to the client.
+    if (idKey && idKey.startsWith(INTERNAL_REQUEST_PREFIX)) {
+      log('WARN', `Dropping late internal response ${idKey}`);
+      return;
+    }
+
     if (idKey && pendingClientRequests.has(idKey)) {
       const pending = pendingClientRequests.get(idKey)!;
       pendingClientRequests.delete(idKey);
@@ -235,7 +242,7 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
         });
       } else if (pending.method === 'tools/list' && msg.result && !msg.error) {
         const resultJson = JSON.stringify(msg.result);
-        const estimatedTokens = Math.ceil(resultJson.length / 4);
+        const estimatedTokens = estimateSchemaTokens(resultJson, charsPerToken);
         safeDbWrite(() => {
           db.updateServerCache(server.id, {
             cachedToolsJson: resultJson,
@@ -264,7 +271,7 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
         db.upsertActiveProcess({
           serverId: server.id,
           proxyPid: process.pid,
-          childPid: child?.pid ?? null,
+          childPid: transport?.pid ?? null,
           state: childReady ? 'running' : 'sleeping',
           lastActivityAt,
         });
@@ -278,18 +285,11 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
     writeToClient(msg);
   };
 
-  const spawnChildProcess = (
+  const spawnTransport = (
     cmd: string,
     args: string[],
     mergedEnv: NodeJS.ProcessEnv
-  ): ChildProcessWithoutNullStreams => {
-    const isDirectNode =
-      cmd === process.execPath ||
-      path.basename(cmd).toLowerCase() === 'node' ||
-      path.basename(cmd).toLowerCase() === 'node.exe';
-    const useShell = process.platform === 'win32' && !isDirectNode && !/\.exe$/i.test(cmd);
-
-    intentionalSleep = false;
+  ): StdioTransport => {
     safeDbWrite(() => {
       db.upsertActiveProcess({
         serverId: server.id,
@@ -300,102 +300,82 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
       });
     });
 
-    log('INFO', `Spawning child: ${cmd} ${args.join(' ')} (shell=${String(useShell)})`);
-    const spawned = spawn(cmd, args, {
+    const spawned = new StdioTransport({
+      command: cmd,
+      args,
       env: mergedEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: useShell,
-      windowsHide: true,
-    });
-    child = spawned;
+      log,
+      onMessage: (message) => handleChildMessage(message as JsonRpcMessage),
+      onError: (err) => {
+        const reason = `Failed to spawn MCP server "${cmd}": ${err.message}`;
+        log('ERROR', reason);
+        const wasCurrent = transport === spawned;
+        if (wasCurrent) {
+          transport = null;
+          childReady = false;
+          childReadyPromise = null;
+          // A superseded child owns no pending requests; failing them here would
+          // break the requests of the child that replaced it.
+          failPendingRequests(reason, err);
+        }
+        if (!shuttingDown && !dbClosed && wasCurrent) {
+          safeDbWrite(() => {
+            db.upsertActiveProcess({
+              serverId: server.id,
+              proxyPid: process.pid,
+              childPid: null,
+              state: 'sleeping',
+              lastActivityAt,
+            });
+          });
+        }
+      },
+      onExit: (info) => {
+        const wasCurrent = transport === spawned;
+        const wasIntentional = info.intentional || shuttingDown;
+        log(
+          wasIntentional ? 'INFO' : 'WARN',
+          `Child exited code=${String(info.code)} signal=${String(info.signal)} intentional=${String(wasIntentional)} current=${String(wasCurrent)}`
+        );
 
-    let stdoutBuffer = '';
-    spawned.stdout.setEncoding('utf8');
-    spawned.stdout.on('data', (chunk: string) => {
-      stdoutBuffer += chunk;
-      let idx = stdoutBuffer.indexOf('\n');
-      while (idx !== -1) {
-        const line = stdoutBuffer.slice(0, idx).replace(/\r$/, '').trim();
-        stdoutBuffer = stdoutBuffer.slice(idx + 1);
-        if (line.length > 0) {
-          try {
-            const parsed = JSON.parse(line) as JsonRpcMessage;
-            handleChildMessage(parsed);
-          } catch (err) {
-            log('WARN', `Invalid JSON from child stdout: ${String(err)} | line=${line}`);
+        if (!wasCurrent) {
+          // A superseded (sleeping or abandoned) child finished stopping. Its
+          // pending requests belong to whoever replaced it and are left alone.
+          if (!wasIntentional) {
+            log('WARN', 'Superseded child exited unexpectedly; leaving current child state intact');
           }
+          return;
         }
-        idx = stdoutBuffer.indexOf('\n');
-      }
-    });
 
-    spawned.stderr.setEncoding('utf8');
-    spawned.stderr.on('data', (chunk: string) => {
-      log('STDERR', chunk.trimEnd());
-    });
-
-    spawned.stdin.on('error', (err) => {
-      log('WARN', `Child stdin error: ${err.message}`);
-    });
-
-    spawned.on('error', (err) => {
-      const reason = `Failed to spawn MCP server "${cmd}": ${err.message}`;
-      log('ERROR', reason);
-      if (child === spawned) {
-        child = null;
+        transport = null;
         childReady = false;
         childReadyPromise = null;
-      }
-      failPendingRequests(reason, err);
-      if (!shuttingDown && !dbClosed) {
-        safeDbWrite(() => {
-          db.upsertActiveProcess({
-            serverId: server.id,
-            proxyPid: process.pid,
-            childPid: null,
-            state: 'sleeping',
-            lastActivityAt,
-          });
-        });
-      }
-    });
 
-    spawned.on('exit', (code, signal) => {
-      const wasIntentional = intentionalSleep || shuttingDown;
-      log(
-        wasIntentional ? 'INFO' : 'WARN',
-        `Child exited code=${String(code)} signal=${String(signal)} intentional=${String(wasIntentional)}`
-      );
-
-      if (child === spawned) {
-        child = null;
-        childReady = false;
-        childReadyPromise = null;
-      }
-
-      if (!wasIntentional) {
-        const reason = `MCP server exited unexpectedly (code=${String(code)})`;
-        failPendingRequests(reason, new Error(reason));
-      } else {
-        for (const [idKey, waiter] of pendingInternalRequests.entries()) {
-          pendingInternalRequests.delete(idKey);
-          waiter.reject(new Error(`MCP child stopped during handshake (code=${String(code)})`));
+        if (wasIntentional) {
+          for (const [idKey, waiter] of pendingInternalRequests.entries()) {
+            pendingInternalRequests.delete(idKey);
+            waiter.reject(new Error(`MCP child stopped during handshake (code=${String(info.code)})`));
+          }
+        } else {
+          const reason = `MCP server exited unexpectedly (code=${String(info.code)})`;
+          failPendingRequests(reason, new Error(reason));
         }
-      }
 
-      if (!shuttingDown && !dbClosed) {
-        safeDbWrite(() => {
-          db.upsertActiveProcess({
-            serverId: server.id,
-            proxyPid: process.pid,
-            childPid: null,
-            state: 'sleeping',
-            lastActivityAt,
+        if (!shuttingDown && !dbClosed) {
+          safeDbWrite(() => {
+            db.upsertActiveProcess({
+              serverId: server.id,
+              proxyPid: process.pid,
+              childPid: null,
+              state: 'sleeping',
+              lastActivityAt,
+            });
           });
-        });
-      }
+        }
+      },
     });
 
+    transport = spawned;
     return spawned;
   };
 
@@ -408,14 +388,14 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
       ...latestServer.env,
     };
 
-    const spawned = spawnChildProcess(cmd, args, mergedEnv);
+    const spawned = spawnTransport(cmd, args, mergedEnv);
 
     // Perform internal MCP initialize handshake
-    const initId = `__pulse_init_${++internalSeq}`;
+    const initId = `${INTERNAL_REQUEST_PREFIX}${++internalSeq}`;
     const initParams = clientInitParams ?? {
       protocolVersion: '2024-11-05',
       capabilities: {},
-      clientInfo: { name: 'mcp-pulse-proxy', version: '0.1.0' },
+      clientInfo: { name: 'mcp-pulse-proxy', version: '0.1.1' },
     };
 
     const initResponse = await new Promise<JsonRpcMessage>((resolve, reject) => {
@@ -436,7 +416,7 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
       });
 
       try {
-        writeToChild({
+        spawned.write({
           jsonrpc: '2.0',
           id: initId,
           method: 'initialize',
@@ -461,7 +441,7 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
       });
     }
 
-    writeToChild({
+    spawned.write({
       jsonrpc: '2.0',
       method: 'notifications/initialized',
     });
@@ -472,7 +452,7 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
       db.upsertActiveProcess({
         serverId: server.id,
         proxyPid: process.pid,
-        childPid: spawned.pid ?? null,
+        childPid: spawned.pid,
         state: 'running',
         lastActivityAt,
       });
@@ -483,8 +463,23 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
     }, 2500).unref();
   };
 
+
   const ensureChildReady = async (): Promise<void> => {
-    if (child && childReady) return;
+    if (transport && childReady) return;
+
+    // A sleep/kill cycle may still be running; let it finish so the child we are
+    // about to spawn cannot be confused with the one being torn down.
+    if (sleepPromise) await sleepPromise;
+    if (transport && childReady) return;
+
+    // A child that never completed its handshake (failed spawn or initialize) is
+    // abandoned here, otherwise spawning a replacement would orphan it.
+    if (transport && !childReady && !childReadyPromise) {
+      const abandoned = transport;
+      transport = null;
+      void abandoned.stop();
+    }
+
     if (!childReadyPromise) {
       childReadyPromise = spawnAndInitializeChild().finally(() => {
         if (!childReady) {
@@ -553,7 +548,7 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
     lastActivityAt = Date.now();
 
     if (!method) {
-      if (child && childReady) {
+      if (transport && childReady) {
         writeToChild(msg);
       }
       return;
@@ -567,9 +562,18 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
     if (method === 'initialize') {
       clientInitParams = (msg.params as Record<string, unknown> | undefined) ?? null;
       const freshServer = db.getServer(server.id);
-      const cachedInit = safeParseJson<unknown>(freshServer?.cachedInitJson ?? null);
+      const cachedInit = safeParseJson<{ protocolVersion?: string }>(
+        freshServer?.cachedInitJson ?? null
+      );
+      const requestedVersion =
+        typeof msg.params?.protocolVersion === 'string' ? msg.params.protocolVersion : null;
+      const cachedVersion = cachedInit?.protocolVersion ?? null;
+      // The cached handshake may come from a different client speaking another
+      // protocol revision; replaying it would break the session, so spawn instead.
+      const cacheMatchesProtocol =
+        !requestedVersion || !cachedVersion || requestedVersion === cachedVersion;
 
-      if (lazy && cachedInit && !child) {
+      if (lazy && cachedInit && cacheMatchesProtocol && !transport) {
         log('INFO', 'Serving initialize from cache (lazy-spawn active)');
         if (hasId) {
           writeToClient({ jsonrpc: '2.0', id: msg.id!, result: cachedInit });
@@ -577,15 +581,22 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
         return;
       }
 
+      if (lazy && cachedInit && !cacheMatchesProtocol) {
+        log(
+          'INFO',
+          `Cached initialize speaks ${cachedVersion ?? 'unknown'} but client requested ${requestedVersion ?? 'unknown'}; spawning child`
+        );
+      }
+
       // Cold start or non-lazy: spawn child and forward real initialize, gating childReady on response
-      if (!child) {
+      if (!transport) {
         const startedAt = Date.now();
         const latestServer = db.getServer(server.id) ?? server;
         const cmd = latestServer.command!;
         const args = latestServer.args;
         const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...latestServer.env };
 
-        const spawned = spawnChildProcess(cmd, args, mergedEnv);
+        const spawned = spawnTransport(cmd, args, mergedEnv);
 
         if (hasId) {
           childReadyPromise = new Promise<void>((resolve, reject) => {
@@ -605,7 +616,7 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
                   db.upsertActiveProcess({
                     serverId: server.id,
                     proxyPid: process.pid,
-                    childPid: spawned.pid ?? null,
+                    childPid: spawned.pid,
                     state: 'running',
                     lastActivityAt,
                   });
@@ -651,14 +662,14 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
     }
 
     if (method === 'notifications/initialized') {
-      if (child && !childReady && childReadyPromise) {
+      if (transport && !childReady && childReadyPromise) {
         try {
           await childReadyPromise;
         } catch {
           return;
         }
       }
-      if (child && childReady) {
+      if (transport && childReady) {
         writeToChild(msg);
       }
       return;
@@ -667,7 +678,7 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
     if (method === 'tools/list') {
       const freshServer = db.getServer(server.id);
       const cachedTools = safeParseJson<unknown>(freshServer?.cachedToolsJson ?? null);
-      if (lazy && cachedTools && !child) {
+      if (lazy && cachedTools && !transport) {
         log('INFO', 'Serving tools/list from cache (lazy-spawn active)');
         if (hasId) {
           writeToClient({ jsonrpc: '2.0', id: msg.id!, result: cachedTools });
@@ -687,7 +698,7 @@ export async function runStdioProxy(options: RunProxyOptions): Promise<void> {
     const intervalMs = Math.min(2000, Math.max(200, idleTimeoutSec * 250));
     idleTimer = setInterval(() => {
       if (
-        child &&
+        transport &&
         childReady &&
         !sleepPromise &&
         pendingClientRequests.size === 0 &&

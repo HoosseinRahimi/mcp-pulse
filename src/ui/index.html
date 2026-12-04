@@ -553,6 +553,27 @@
       lastPreview: null,
     };
 
+    // The URL printed by `mcp-pulse dashboard` carries a per-session access token.
+    // Keep it for this tab and send it as a header on every API call.
+    const TOKEN_STORAGE_KEY = 'mcp-pulse-token';
+    const TOKEN = (() => {
+      const fromQuery = new URLSearchParams(location.search).get('token');
+      if (fromQuery) {
+        try {
+          sessionStorage.setItem(TOKEN_STORAGE_KEY, fromQuery);
+        } catch (err) {
+          // Storage can be unavailable; the token still works for this page load.
+        }
+        history.replaceState(null, '', location.pathname);
+        return fromQuery;
+      }
+      try {
+        return sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
+      } catch (err) {
+        return '';
+      }
+    })();
+
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
@@ -563,11 +584,22 @@
 
     async function api(url, opts = {}) {
       const res = await fetch(url, {
-        headers: { 'Content-Type': 'application/json' },
         ...opts,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Pulse-Token': TOKEN,
+          ...(opts.headers || {}),
+        },
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Request failed');
+      if (!res.ok) {
+        const message = data.error || 'Request failed';
+        throw new Error(
+          res.status === 401
+            ? `${message}. Open the URL printed by "mcp-pulse dashboard" (it contains the access token).`
+            : message
+        );
+      }
       return data;
     }
 
@@ -882,11 +914,18 @@
       });
       state.lastPreview = preview;
       document.getElementById('optimize-summary').textContent =
-        `${preview.candidates.length} server(s) selected to disable · Est. RAM saved: ${preview.totalRamSavedMb.toFixed(1)} MB · Context tokens saved: ~${preview.totalTokensSaved}`;
+        `${preview.candidates.length} server(s) selected to disable · Est. RAM saved: ${preview.totalRamSavedMb.toFixed(1)} MB · Context tokens saved: ~${preview.totalTokensSaved}` +
+        (preview.unmeasuredCount
+          ? ` · ${preview.unmeasuredCount} server(s) have no usage data (remote or not wrapped) and are skipped`
+          : '');
 
       const tbody = document.getElementById('optimize-tbody');
       if (preview.candidates.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" class="muted">No idle/unused servers match these thresholds.</td></tr>';
+        tbody.innerHTML = `<tr><td colspan="5" class="muted">No measurable idle/unused servers match these thresholds.${
+          preview.unmeasuredCount
+            ? ` ${preview.unmeasuredCount} server(s) are unmeasured (remote transports or stdio servers that are not wrapped).`
+            : ''
+        }</td></tr>`;
       } else {
         tbody.innerHTML = preview.candidates
           .map(

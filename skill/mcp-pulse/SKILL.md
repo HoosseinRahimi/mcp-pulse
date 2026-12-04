@@ -33,7 +33,7 @@ mcp-pulse rank
 
 ### 2. Enable Usage Tracking & Lazy-Sleep (Wrap)
 To measure exact tool calls and enable cached-schema lazy-spawning (`0 MB` idle RAM) and automatic idle sleep:
-1. Ask the user for confirmation before modifying their client config files (`wrap` rewrites stdio server entries to run through `mcp-pulse proxy --server-id <id>`).
+1. Ask the user for confirmation before modifying their client config files (`wrap` rewrites stdio server entries to run through `mcp-pulse proxy --server-id <id>`, and remote HTTP/SSE entries to be relayed through it).
 2. Run:
    ```bash
    mcp-pulse wrap --all
@@ -47,6 +47,7 @@ To measure exact tool calls and enable cached-schema lazy-spawning (`0 MB` idle 
    mcp-pulse optimize
    ```
    Optional tuning flags: `--inactive-days <n>`, `--min-frecency <n>`, `--keep-top <n>`, `--ram-budget <mb>`, `--max-active <n>`, `--client <client>`.
+   Servers whose usage cannot be measured (remote transports, stdio servers that are not wrapped) are never proposed; wrap them first if you want them evaluated.
 2. Show the user the candidate servers, reasons, and projected RAM/token savings. Ask if any critical servers should be protected first:
    ```bash
    mcp-pulse pin <serverId>
@@ -66,8 +67,7 @@ To measure exact tool calls and enable cached-schema lazy-spawning (`0 MB` idle 
   mcp-pulse clean-zombies
   ```
 
-### 5. Profiles & Web Dashboard
-- Save/switch presets (confirm before applying a profile that disables servers):
+### 5. Profiles & Web Dashboard- Save/switch presets (confirm before applying a profile that disables servers):
   ```bash
   mcp-pulse profile save <name>
   mcp-pulse profile list
@@ -77,12 +77,14 @@ To measure exact tool calls and enable cached-schema lazy-spawning (`0 MB` idle 
   ```bash
   mcp-pulse dashboard --open
   ```
+  The printed URL contains a per-session access token; open it exactly as printed (the API rejects requests without it).
 
 ## Safety & Rollback Guardrails
 
 - **Never mutate real client MCP configs** (`wrap`, `unwrap`, `enable`, `disable`, `optimize --apply`, `profile apply`) without explicit user approval.
+- Start with `mcp-pulse doctor` when something looks wrong: it checks the Node version, the state directory, client configs, broken wraps and stale proxy processes (`--json` for a machine-readable report).
 - For isolated testing or demos, always pass temporary `MCP_PULSE_HOME` and `MCP_PULSE_CLIENTS_JSON` environment variables.
-- Every config modification creates a timestamped backup in `~/.mcp-pulse/backups/`.
+- Every config modification creates a timestamped backup in `~/.mcp-pulse/backups/` (newest 50 kept); `mcp-pulse backups list` and `mcp-pulse restore <file>` inspect and roll them back.
 - Servers disabled on clients without a native `"disabled": true` flag (Claude Desktop, Claude Code) are preserved in `~/.mcp-pulse/disabled-vault.json` and restored cleanly with `mcp-pulse enable <serverId>`.
 - To undo all proxy wrappers at any time, run `mcp-pulse unwrap --all`.
 

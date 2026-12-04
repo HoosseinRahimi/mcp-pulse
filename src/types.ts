@@ -1,10 +1,18 @@
-export type ClientId =
+/**
+ * Built-in client ids. Project-scoped scopes append their own suffix
+ * (for example `claude-code@/path/to/project`), so a client id is an open string.
+ */
+export type BuiltInClientId =
   | 'claude-desktop'
   | 'cursor'
   | 'antigravity'
   | 'claude-code'
   | 'windsurf'
-  | 'cline';
+  | 'cline'
+  | 'claude-code-project'
+  | 'cursor-project';
+
+export type ClientId = string;
 
 export type TransportKind = 'stdio' | 'remote';
 export type RuntimeProcessState = 'sleeping' | 'running' | 'starting';
@@ -35,7 +43,8 @@ export interface ServerRecord {
   enabled: boolean;
   wrapped: boolean;
   pinned: boolean;
-  idleTimeoutSec: number;
+  /** Per-server override; null means "use settings.idleSleepSec". */
+  idleTimeoutSec: number | null;
   lastSeenRamMb: number | null;
   estimatedTokens: number | null;
   cachedInitJson: string | null;
@@ -87,6 +96,8 @@ export interface PolicySettings {
   ramBudgetMb: number;
   maxActiveServers: number;
   lazySpawn: boolean;
+  /** Characters per token used when estimating context cost of tool schemas. */
+  charsPerToken: number;
 }
 
 export interface ProcessTreeInfo {
@@ -132,6 +143,8 @@ export interface PrunePreview {
   totalTokensSaved: number;
   keptCount: number;
   disabledCount: number;
+  /** Enabled servers whose usage can never be observed (remote or unwrapped stdio). */
+  unmeasuredCount: number;
 }
 
 export interface OptimizeOptions {
