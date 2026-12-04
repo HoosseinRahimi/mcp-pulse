@@ -288,7 +288,7 @@ let backupSeq = 0;
 /** How many timestamped config backups are kept; older ones are pruned. */
 const MAX_BACKUPS = 50;
 
-const BACKUP_NAME_PATTERN = /^(.+)-(\d{4}-\d{2}-\d{2}T[\d-]+)-\d+-\d+\.json$/;
+const BACKUP_NAME_PATTERN = /^(.+)-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d+-\d+\.json$/;
 
 export function listBackups(): BackupEntry[] {
   const dir = getBackupsDir();

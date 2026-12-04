@@ -16,9 +16,14 @@ interface MaybeTool {
   input_schema?: unknown;
 }
 
-function safeParse(raw: string): { tools?: unknown[] } | null {
+interface MaybeToolList {
+  tools?: unknown;
+  result?: { tools?: unknown };
+}
+
+function safeParse(raw: string): MaybeToolList | null {
   try {
-    return JSON.parse(raw) as { tools?: unknown[] };
+    return JSON.parse(raw) as MaybeToolList;
   } catch {
     return null;
   }
@@ -36,9 +41,9 @@ export function estimateSchemaTokens(
     ? charsPerToken
     : DEFAULT_CHARS_PER_TOKEN;
   const parsed = safeParse(toolsListJson);
-  const tools = Array.isArray(parsed?.tools) ? parsed.tools : null;
+  const tools = Array.isArray(parsed?.tools) ? parsed.tools : parsed?.result?.tools;
 
-  if (!tools) {
+  if (!Array.isArray(tools)) {
     return Math.ceil(toolsListJson.length / perToken);
   }
 
